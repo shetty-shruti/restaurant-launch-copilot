@@ -1,0 +1,185 @@
+# Rule documents the copilot answers from: one entry per document.
+#
+#   python -m ingest.download          downloads every entry to data/raw/{jurisdiction}/
+#                                      and records it in the `documents` table
+#
+# Each entry is ONE official file, fetched from the publisher by URL or API. Nothing is crawled.
+#
+# Fields
+#   source        short name shown in citations; (jurisdiction, source, version) is unique
+#   title         full title of the document
+#   jurisdiction  'federal', 'us-ny' (New York State) or 'us-ny-nyc' (New York City)
+#   publisher     who issues it
+#   doc_type      code | regulation | rule | guidance | guide
+#   file          file name under data/raw/{jurisdiction}/
+#   version       edition label. Leave it out for PDFs that print no edition: the downloader
+#                 then uses the date the PDF was last modified (from its metadata).
+#   effective_date  YYYY-MM-DD, if the document states one
+#
+# A document comes from exactly one of:
+#   url           a direct PDF download (also the citation link)
+#   ecfr          {title, part} plus optionally subpart or section: pulled as XML from the
+#                 eCFR API. The version is the date the part was last amended.
+#
+# How ingest/parse.py splits a PDF into sections (eCFR XML needs none of this: the XML
+# already marks every section):
+#   parse.section   regex for a section heading at the start of a line. Its first capturing
+#                   group that matched is the section id, e.g. '3-501.16' or '81.09'.
+#                   Leave it out to keep the whole document as one unsectioned text.
+#   parse.part      regex for a running page header that names the part of the document a
+#                   page belongs to, e.g. 'Annex 3' in the Food Code, where the annexes repeat
+#                   the chapter section numbers. It becomes a prefix of the section id.
+#   parse.tables    true to detect tables and write each row on one line, cells joined by " | "
+#
+# Licensing: federal documents are public domain. nyc.gov content is City property, so the
+# files stay out of git (data/raw/ is in .gitignore); citations link to the official URL.
+
+documents:
+  # --------------------------------------------------------------------------- federal
+  # Released Sep 17, 2026; replaces the 2022 edition. A model code that states and cities
+  # adopt (NYC's own food rules are Health Code Article 81).
+  - source: FDA Food Code
+    title: Food Code 2026, U.S. Public Health Service
+    jurisdiction: federal
+    publisher: FDA
+    doc_type: code
+    url: https://www.fda.gov/media/194741/download
+    file: fda-food-code-2026.pdf
+    version: "2026"
+    parse:
+      section: '^(\d-\d{3}\.\d{2})\s'
+      part: '^(Annex \d+)\.'
+
+  # Only the two restaurant sections of Part 101 (the rest is packaged-food labelling).
+  # The rest of the part is deliberately NOT indexed: questions about it are good
+  # "not covered by these documents" test cases for the eval set.
+  - source: 21 CFR 101.10
+    title: "21 CFR 101.10: Nutrition labeling of restaurant foods whose labels or labeling bear nutrient content claims or health claims"
+    jurisdiction: federal
+    publisher: eCFR (FDA)
+    doc_type: regulation
+    ecfr: {title: 21, part: 101, section: "101.10"}
+    file: 21-cfr-101-10.xml
+
+  - source: 21 CFR 101.11
+    title: "21 CFR 101.11: Nutrition labeling of standard menu items in covered establishments"
+    jurisdiction: federal
+    publisher: eCFR (FDA)
+    doc_type: regulation
+    ecfr: {title: 21, part: 101, section: "101.11"}
+    file: 21-cfr-101-11.xml
+
+  - source: 29 CFR 531
+    title: "29 CFR Part 531: Wage Payments Under the Fair Labor Standards Act (incl. tip credits)"
+    jurisdiction: federal
+    publisher: eCFR (Department of Labor)
+    doc_type: regulation
+    ecfr: {title: 29, part: 531}
+    file: 29-cfr-531.xml
+
+  - source: 29 CFR 785
+    title: "29 CFR Part 785: Hours Worked"
+    jurisdiction: federal
+    publisher: eCFR (Department of Labor)
+    doc_type: regulation
+    ecfr: {title: 29, part: 785}
+    file: 29-cfr-785.xml
+
+  - source: 29 CFR 516
+    title: "29 CFR Part 516: Records To Be Kept by Employers"
+    jurisdiction: federal
+    publisher: eCFR (Department of Labor)
+    doc_type: regulation
+    ecfr: {title: 29, part: 516}
+    file: 29-cfr-516.xml
+
+  - source: 29 CFR 1910 Subpart E
+    title: "29 CFR 1910 Subpart E: Exit Routes and Emergency Planning (OSHA)"
+    jurisdiction: federal
+    publisher: eCFR (OSHA)
+    doc_type: regulation
+    ecfr: {title: 29, part: 1910, subpart: E}
+    file: 29-cfr-1910-subpart-e.xml
+
+  - source: 29 CFR 1910 Subpart L
+    title: "29 CFR 1910 Subpart L: Fire Protection (OSHA)"
+    jurisdiction: federal
+    publisher: eCFR (OSHA)
+    doc_type: regulation
+    ecfr: {title: 29, part: 1910, subpart: L}
+    file: 29-cfr-1910-subpart-l.xml
+
+  - source: 29 CFR 1910.1200
+    title: "29 CFR 1910.1200: Hazard Communication (OSHA)"
+    jurisdiction: federal
+    publisher: eCFR (OSHA)
+    doc_type: regulation
+    ecfr: {title: 29, part: 1910, section: "1910.1200"}
+    file: 29-cfr-1910-1200.xml
+
+  # "2010" is the edition, not a sign it is out of date: these are still the enforceable
+  # DOJ standards (mandatory since 2012-03-15). DOJ's separate guidance PDF is skipped for now.
+  - source: 2010 ADA Standards
+    title: 2010 ADA Standards for Accessible Design
+    jurisdiction: federal
+    publisher: U.S. Department of Justice
+    doc_type: code
+    url: https://www.ada.gov/assets/pdfs/2010-design-standards.pdf
+    file: ada-2010-design-standards.pdf
+    version: "2010"
+    effective_date: "2012-03-15"
+    parse:
+      # 101 to 1010, so a year such as "2010 ADA Standards" is not taken for a section
+      section: '^((?:10\d\d|[1-9]\d\d)(?:\.\d+){0,5})\s'
+
+  # --------------------------------------------------------------------------- New York State
+  - source: NY Hospitality Wage Order Summary
+    title: "Wage Order Summary: Hospitality Industry (12 NYCRR Part 146)"
+    jurisdiction: us-ny
+    publisher: NYS Department of Labor
+    doc_type: guidance
+    url: https://forms.labor.ny.gov/WP/Part146.pdf
+    file: ny-hospitality-wage-order-part146.pdf
+    version: rates as of 2026-01-01
+    parse:
+      tables: true
+
+  # --------------------------------------------------------------------------- New York City
+  - source: NYC Health Code Article 81
+    title: "NYC Health Code Article 81: Food Preparation and Food Establishments"
+    jurisdiction: us-ny-nyc
+    publisher: NYC DOHMH
+    doc_type: code
+    url: https://www.nyc.gov/assets/doh/downloads/pdf/about/healthcode/health-code-article81.pdf
+    file: nyc-health-code-article81.pdf
+    parse:
+      section: '^§\s?(81\.\d+)'
+
+  # Replaces the plan's "enforcement guidelines" PDF, which nyc.gov no longer serves (404).
+  # Chapter 23 is the inspection rule itself; its appendices list every violation code
+  # (e.g. 04L) with its points, penalty and the Article 81 section it enforces.
+  - source: NYC Rules Chapter 23 (Inspections)
+    title: "24 RCNY Chapter 23: Food Service Establishment Inspection Procedures, with Appendices 23-A to 23-C"
+    jurisdiction: us-ny-nyc
+    publisher: NYC DOHMH
+    doc_type: rule
+    url: https://www.nyc.gov/assets/doh/downloads/pdf/about/healthcode/health-code-chapter23.pdf
+    file: nyc-rules-chapter23-inspections.pdf
+    effective_date: "2025-11-15"
+    parse:
+      section: '^(?:§\s?(23-\d{2})|(APPENDIX 23-[A-C]))'
+      tables: true
+
+  # The nyc.gov/html/dot copy now 404s; this is the same Notice of Adoption on the City's
+  # official rules portal.
+  - source: Dining Out NYC Rules
+    title: "NYC DOT Notice of Adoption: Dining Out NYC (permanent outdoor dining) Rules"
+    jurisdiction: us-ny-nyc
+    publisher: NYC DOT
+    doc_type: rule
+    url: https://rules.cityofnewyork.us/wp-content/uploads/2024/02/DOT-Notice-of-Adoption-DOT-Dining-Out-NYC-Rules-Accessible.pdf
+    file: nyc-dining-out-rules.pdf
+    version: "2024"
+    effective_date: "2024-03-03"
+    parse:
+      section: '^§\s?(\d+-\d{2}|\d{1,2})\.?\s'

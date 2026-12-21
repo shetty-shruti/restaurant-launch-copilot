@@ -104,7 +104,7 @@ def check_database() -> str:
             "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
         )
     }
-    expected = {"filings", "sections", "chunks", "xbrl_cache", "audit_log"}
+    expected = {"documents", "chunks", "inspections", "audit_log"}
     if missing := expected - tables:
         raise RuntimeError(f"tables missing: {sorted(missing)}")
     state["conn"] = conn

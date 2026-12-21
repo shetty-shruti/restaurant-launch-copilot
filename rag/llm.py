@@ -1,19 +1,38 @@
 """One small interface over the LLM provider, so switching provider is a one-file change."""
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Protocol
+from typing import Protocol, TypeVar
+
+from pydantic import BaseModel
 
 from app.config import get_settings
+
+T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class StructuredReply[M: BaseModel]:
+    parsed: M  # the reply, already validated against the Pydantic model
+    model: str  # the model that actually answered (can differ after a fallback)
+    input_tokens: int
+    output_tokens: int
 
 
 class LLMClient(Protocol):
     def complete(self, system: str, user: str, *, model: str | None = None) -> str: ...
 
+    def complete_json(
+        self, system: str, user: str, schema: type[T], *, model: str | None = None
+    ) -> StructuredReply[T]: ...
+
 
 class AnthropicClient:
     """Calls the Anthropic Messages API directly (used until Bedrock access is approved)."""
 
-    def __init__(self, api_key: str, default_model: str, max_tokens: int = 1024) -> None:
+    def __init__(self, api_key: str, default_model: str, max_tokens: int = 16000) -> None:
         import anthropic
 
         self._client = anthropic.Anthropic(api_key=api_key)
@@ -29,6 +48,35 @@ class AnthropicClient:
         )
         # The reply is a list of content blocks; join the text ones.
         return "".join(block.text for block in response.content if block.type == "text")
+
+    def complete_json(
+        self, system: str, user: str, schema: type[T], *, model: str | None = None
+    ) -> StructuredReply[T]:
+        """Ask for a reply that matches `schema` (structured outputs).
+
+        The API constrains the model to emit JSON matching the schema, and the SDK parses
+        it into the Pydantic model, so we never hand-parse JSON or retry on bad output.
+
+        `fallbacks="default"`: if the model declines for a safety reason, the API re-runs
+        the request on a fallback model inside the same call (server-side fallback beta).
+        """
+        response = self._client.beta.messages.parse(
+            model=model or self._default_model,
+            max_tokens=self._max_tokens,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_format=schema,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+        if response.stop_reason == "refusal" or response.parsed_output is None:
+            raise RuntimeError(f"The model returned no answer (stop_reason={response.stop_reason})")
+        return StructuredReply(
+            parsed=response.parsed_output,
+            model=response.model,
+            input_tokens=response.usage.input_tokens,
+            output_tokens=response.usage.output_tokens,
+        )
 
 
 @lru_cache

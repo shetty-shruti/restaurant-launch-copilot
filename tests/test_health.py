@@ -11,3 +11,33 @@ def test_health() -> None:
 
 def test_ask_validates_input() -> None:
     assert client.post("/ask", json={"question": ""}).status_code == 422
+
+
+def test_jurisdiction_layers() -> None:
+    from rag.retrieval import jurisdictions_for
+
+    assert jurisdictions_for("us-ny-nyc") == ["us-ny-nyc", "us-ny", "federal"]
+    assert jurisdictions_for("us-ny") == ["us-ny", "federal"]
+    assert jurisdictions_for("federal") == ["federal"]
+    assert jurisdictions_for(None) is None
+
+
+def test_prompt_numbers_sources() -> None:
+    from rag.chain import build_prompt
+    from rag.retrieval import SearchHit
+
+    hit = SearchHit(
+        1,
+        0.2,
+        "us-ny-nyc",
+        "NYC Health Code Article 81",
+        "81.09",
+        "Foods.",
+        12,
+        13,
+        "https://example/a81.pdf#page=12",
+        "header\nCold food at 41 F.",
+    )
+    prompt = build_prompt("cold food?", [hit])
+    assert "[1] NYC Health Code Article 81 81.09 (us-ny-nyc, page 12-13)" in prompt
+    assert prompt.index("<sources>") < prompt.index("Cold food") < prompt.index("</sources>")

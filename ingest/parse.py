@@ -1,214 +1,376 @@
-"""Parse 10-K HTML into clean text split by Item 1A, Item 7 and Item 8.
+"""Step 2 of RAG ingestion: turn each downloaded document into sections of clean text.
 
-Two steps:
+    python -m ingest.parse                     # every document in the `documents` table
+    python -m ingest.parse --only "NYC Health Code Article 81"
 
-1. html_to_text: turn the HTML into plain text where each paragraph is one line and
-   each table row is one line with cells joined by " | ". Keeping a row on one line
-   matters for a financial Q&A app: "Net income | 57,048 | 58,471" can be retrieved
-   and read; the number on its own line, far from its label, cannot.
-2. extract_sections: find where Items 1A, 7 and 8 start and end in that text.
+Why sections, and not just "all the text"? A rule is cited by its section: "Article 81,
+§81.09" or "Food Code 3-501.16". If we know which section every piece of text came from,
+the chunks we build next can carry that id, and every answer can cite it exactly.
 
-10-Ks come in two layouts, and our two banks show both:
+Output: one JSON line per section in data/processed/{jurisdiction}/{file}.jsonl, e.g.
 
-- Inline (BAC): the MD&A and financial statements sit directly under their
-  "Item 7." and "Item 8." headings.
-- Cross-referenced (JPM): "Item 7." is a single sentence saying the MD&A "appears on
-  pages 46-160", and the real MD&A comes later, from the bank's annual report. For
-  those we fall back to the annual report's own headings.
+    {"section": "81.09", "heading": "Potentially hazardous (...) foods.",
+     "page_start": 12, "page_end": 15,
+     "pages": [{"page": 12, "text": "..."}, {"page": 13, "text": "..."}, ...]}
 
-Every 10-K also starts with a table of contents that repeats each "Item" heading, so for
-each item we take the heading occurrence that starts the longest stretch of text.
+Text is kept page by page, so the chunker can later give each chunk its own exact page
+range (a section can span several pages). Page numbers are the PDF's physical pages
+(1 = first page of the file), which is what a "#page=12" link opens; the number printed
+on the page can differ (the Food Code's page 100 is printed "72").
 
-Run it from the project root to parse everything that ingest.edgar downloaded:
+Two kinds of input:
 
-    python -m ingest.parse                       # all files under data/raw/
-    python -m ingest.parse data/raw/JPM/2025.html
-
-It writes one .txt per section to data/processed/{ticker}/{year}/ so you can read them.
+* eCFR XML (federal regulations): the structure is explicit. Every section is a <DIV8>
+  element with its number and heading, so parsing is just walking the tree.
+* PDF: a PDF is only positioned text, with no idea what a "section" is. We extract the text
+  with PyMuPDF, delete page furniture (running headers, footers, page numbers), then find
+  headings with a regex per document (from data/sources.yaml). This is the messy part;
+  comparing it with the XML path shows why structured sources are worth looking for.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
-import warnings
+import xml.etree.ElementTree as ET
 from collections import Counter
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
-from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+import pymupdf
 
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-RAW_DIR = PROJECT_DIR / "data" / "raw"
+from ingest.db import connect
+from ingest.download import PROJECT_DIR, load_manifest
+
 PROCESSED_DIR = PROJECT_DIR / "data" / "processed"
 
-SECTIONS = ("Item 1A", "Item 7", "Item 8")
-
-# Tags that start a new line of text. Everything else (span, a, b, ix:nonFraction...)
-# is inline, so its text joins the words around it.
-BLOCK_TAGS = ["p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table"]
-
-# "Item 7." at the start of a line. Group 1 is the item number: 1, 1A, 7, 7A, 8, 9C...
-ITEM_HEADING = re.compile(r"^item\s*(\d{1,2}[a-c]?)\b", re.IGNORECASE | re.MULTILINE)
-
-# A heading section shorter than this that mentions pages is a cross-reference stub.
-CROSS_REFERENCE_MAX_CHARS = 3000
-
-# Fallback headings for the cross-referenced layout: (start, end) of each section.
-# Anchored with $ so they match the real heading line, not a table-of-contents row
-# such as "Report of Independent Registered Public Accounting Firm | 162".
-_INTERNAL_CONTROL = r"^management.s report on internal control over financial reporting$"
-ANNUAL_REPORT_HEADINGS = {
-    "Item 7": (r"^management.s discussion and analysis$", _INTERNAL_CONTROL),
-    "Item 8": (_INTERNAL_CONTROL, r"^glossary of terms and acronyms$"),
-}
+# A heading this long is really a sentence that starts with a section number.
+MAX_HEADING_CHARS = 150
 
 
-def html_to_text(html: str) -> str:
-    """Plain text with one paragraph or one table row per line."""
-    warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
-    soup = BeautifulSoup(html, "lxml")
+@dataclass
+class Section:
+    section: str | None  # e.g. '3-501.16'; None for text before the first heading
+    heading: str | None
+    pages: list[dict[str, Any]] = field(default_factory=list)  # [{"page": 12, "text": "..."}]
+    url: str | None = None  # set only when the section has its own page (eCFR)
 
-    # Drop what a reader never sees: scripts, styles, and the hidden inline-XBRL block
-    # (machine-readable facts the SEC embeds in the page, which would add noise).
-    for tag in soup.find_all(["script", "style", "head", "ix:header"]):
-        tag.decompose()
-    for tag in soup.find_all(style=re.compile(r"display:\s*none")):
-        tag.decompose()
+    @property
+    def text(self) -> str:
+        return "\n".join(p["text"] for p in self.pages)
 
-    for row in soup.find_all("tr"):
-        cells = [cell.get_text(" ", strip=True) for cell in row.find_all(["td", "th"])]
-        row.replace_with(_table_row(cells) + "\n")
-    for tag in soup.find_all(BLOCK_TAGS):
-        tag.insert_after("\n")
-
-    lines = []
-    for line in soup.get_text().splitlines():
-        line = re.sub(r"\s+", " ", line).strip()
-        if line:
-            lines.append(line)
-    return "\n".join(lines)
-
-
-def _table_row(cells: list[str]) -> str:
-    """Join a row's cells, keeping "$", "%" and ")" next to their numbers."""
-    merged: list[str] = []
-    for cell in (c for c in cells if c):
-        if merged and merged[-1] in ("$", "("):
-            merged[-1] += cell
-        elif merged and cell in ("%", ")", ")%"):
-            merged[-1] += cell
+    def add(self, page: int | None, line: str) -> None:
+        if self.pages and self.pages[-1]["page"] == page:
+            self.pages[-1]["text"] += "\n" + line
         else:
-            merged.append(cell)
-    return " | ".join(merged)
+            self.pages.append({"page": page, "text": line})
+
+    def to_json(self) -> dict[str, Any]:
+        numbered = [p["page"] for p in self.pages if p["page"] is not None]
+        out = asdict(self)
+        out["page_start"] = min(numbered, default=None)
+        out["page_end"] = max(numbered, default=None)
+        return out
 
 
-def extract_sections(html: str) -> dict[str, str]:
-    """Return {"Item 1A": text, "Item 7": text, "Item 8": text}.
+# =========================================================================== eCFR XML
 
-    A section that can't be found is left out, so check which keys came back.
-    """
-    text = html_to_text(html)
-    headings = [(m.start(), m.group(1).upper()) for m in ITEM_HEADING.finditer(text)]
-
-    sections: dict[str, str] = {}
-    for name in SECTIONS:
-        number = name.split()[1].upper()
-        body = _longest_section(text, headings, number)
-        if body and _is_cross_reference(body) and name in ANNUAL_REPORT_HEADINGS:
-            body = _annual_report_section(text, *ANNUAL_REPORT_HEADINGS[name])
-        if body:
-            sections[name] = remove_page_furniture(body)
-    return sections
+# Elements that hold citations and authority notes, not rule text.
+ECFR_SKIP = {"HEAD", "CITA", "SECAUTH", "AUTH", "SOURCE"}
+# Elements that are one block of text (a paragraph, a heading, a table). Anything else
+# is a wrapper (EXTRACT, NOTE, ...) whose blocks we look inside.
+ECFR_BLOCKS = {"P", "FP", "HD1", "HD2", "HD3", "TABLE", "GPOTABLE", "FTNT", "E"}
 
 
-def _longest_section(text: str, headings: list[tuple[int, str]], number: str) -> str:
-    """Of all "Item {number}" headings, take the one followed by the most text.
-
-    A section runs from its heading to the next heading for a different item. Table of
-    contents entries are a line apart, so they lose to the real heading.
-    """
-    best = ""
-    for i, (start, item) in enumerate(headings):
-        if item != number:
+def _blocks(element: ET.Element) -> Any:
+    for child in element:
+        if child.tag in ECFR_SKIP:
             continue
-        end = next((pos for pos, other in headings[i + 1 :] if other != number), len(text))
-        if end - start > len(best):
-            best = text[start:end]
-    return best
+        if child.tag in ECFR_BLOCKS or len(child) == 0:
+            yield child
+        else:
+            yield from _blocks(child)
 
 
-def _is_cross_reference(body: str) -> bool:
-    return len(body) < CROSS_REFERENCE_MAX_CHARS and re.search(r"\bpages?\s+\d", body) is not None
+def _flat(element: ET.Element) -> str:
+    return " ".join("".join(element.itertext()).split())
 
 
-def _annual_report_section(text: str, start_pattern: str, end_pattern: str) -> str:
-    """Find a section by the annual report's own headings (cross-referenced layout).
+def _xml_text(element: ET.Element) -> str:
+    """Text of one block element. Tables become one line per row, cells joined by " | "
+    (eCFR uses two table formats: GPOTABLE/ROW/ENT and HTML-style TABLE/TR/TD)."""
+    if element.tag == "GPOTABLE":
+        return "\n".join(" | ".join(_flat(c) for c in row) for row in element.iter("ROW"))
+    if element.tag == "TABLE":
+        return "\n".join(" | ".join(_flat(c) for c in row) for row in element.iter("TR"))
+    return _flat(element)
 
-    Takes the start heading that comes after the "Item" headings end, so we skip the
-    annual report's table of contents, then runs to the next end heading.
+
+def parse_ecfr(path: Path, title: int) -> list[Section]:
+    """Every <DIV8 TYPE="SECTION"> and appendix <DIV9> becomes one Section.
+
+    Some sections carry long appendices inside them (1910.1200 has Appendices A to H,
+    ~300k chars). Each starts with an <HD1> heading "Appendix A to § 1910.1200 ...", and
+    gets its own Section, so a question about Appendix C can cite Appendix C.
     """
-    flags = re.IGNORECASE | re.MULTILINE
-    after_items = max((m.start() for m in ITEM_HEADING.finditer(text)), default=0)
-    start = re.compile(start_pattern, flags).search(text, after_items)
-    if not start:
+    root = ET.parse(path).getroot()
+    sections = []
+    for div in root.iter():
+        if div.tag not in ("DIV8", "DIV9"):
+            continue
+        head = div.find("HEAD")
+        number = div.get("N", "")
+        # "§ 531.52 General restrictions on ..." -> "General restrictions on ..."
+        heading = re.sub(r"^§+\s*[\d.]+\s*", "", _flat(head) if head is not None else "")
+        if div.tag == "DIV8":
+            url = f"https://www.ecfr.gov/current/title-{title}/section-{number}"
+        else:  # appendices have no page of their own; link the part
+            url = f"https://www.ecfr.gov/current/title-{title}/part-{number.split()[-1]}"
+            number = re.sub(r" of Part \d+$", "", number)  # "Appendix A to Subpart L"
+        section = Section(section=number, heading=heading, url=url)
+        sections.append(section)
+        for child in _blocks(div):
+            text = _xml_text(child)
+            if not text:
+                continue
+            if child.tag == "HD1" and (m := re.match(r"Appendix [A-Z]+\b", text)):
+                section = Section(section=f"{number} {m.group(0)}", heading=text, url=url)
+                sections.append(section)
+            section.add(None, text)
+    return [s for s in sections if s.pages]
+
+
+# =========================================================================== PDF
+
+
+def _cell_text(words: list[tuple[Any, ...]], bbox: tuple[float, ...] | None) -> str:
+    """Rebuild a table cell's text from the words inside its box.
+
+    PyMuPDF's own table.extract() glues words together on some PDFs ("NYCHC8123(a)"), so
+    we place each word (with its position) into the cell whose box holds its centre.
+    """
+    if bbox is None:
         return ""
-    end = re.compile(end_pattern, flags).search(text, start.end())
-    return text[start.start() : end.start() if end else len(text)]
+    x0, y0, x1, y1 = bbox
+    inside = [w for w in words if x0 <= (w[0] + w[2]) / 2 <= x1 and y0 <= (w[1] + w[3]) / 2 <= y1]
+    inside.sort(key=lambda w: (round(w[3]), w[0]))  # top to bottom, then left to right
+    return " ".join(w[4] for w in inside)
 
 
-def remove_page_furniture(body: str) -> str:
-    """Drop page numbers and the running headers and footers printed on every page.
+def page_lines(page: pymupdf.Page, tables: bool) -> list[str]:
+    """The page's text as lines, top to bottom. Each table row becomes one line."""
+    items: list[tuple[float, str]] = []  # (y position, line)
+    table_boxes = []
+    if tables:
+        words = page.get_text("words")
+        for table in page.find_tables().tables:
+            table_boxes.append(pymupdf.Rect(table.bbox))
+            for row in table.rows:
+                # Empty cells are dropped: "08A | | | NYCHC 81.23(a)" -> "08A | NYCHC 81.23(a)"
+                cells = [text for cell in row.cells if (text := _cell_text(words, cell))]
+                if cells:
+                    items.append((row.bbox[1], " | ".join(cells)))
+    # Text blocks outside every table (a block is a paragraph-ish group of lines).
+    for x0, y0, x1, y1, text, *_ in page.get_text("blocks", sort=True):
+        if any(box.intersects(pymupdf.Rect(x0, y0, x1, y1)) for box in table_boxes):
+            continue
+        for i, line in enumerate(text.splitlines()):
+            items.append((y0 + i * 0.01, line))  # keep a block's lines in order
+    items.sort(key=lambda item: item[0])
+    lines = [" ".join(line.split()) for _, line in items]
+    return [line for line in lines if line]
 
-    A short line that repeats on many pages, such as "Bank of America 86" or
-    "JPMorgan Chase & Co./2025 Form 10-K | 161", is page furniture, not content.
-    Left in, it would show up in every chunk and blur retrieval. Page numbers
-    differ from page to page, so lines are compared with the page number taken off.
+
+def _furniture_key(line: str) -> str:
+    """Compare lines with digits masked, so 'Page 6 of 31' matches 'Page 7 of 31'."""
+    return re.sub(r"\d+", "#", line.lower())
+
+
+def strip_furniture(pages: list[list[str]], edge: int = 3) -> list[list[str]]:
+    """Remove running headers, footers and page numbers.
+
+    A line in the top or bottom `edge` lines of a page that repeats on many pages
+    ("FDA Food Code 2026", "Chapter 3. Food", "Page 6 of 31") is furniture, not content.
+    Left in, it would land in many chunks and pull unrelated questions towards them.
     """
-    lines = body.splitlines()
-    keys = [_without_page_number(line) for line in lines]
-    counts = Counter(keys)
-    kept = [
-        line
-        for line, key in zip(lines, keys, strict=True)
-        if key and not (_looks_like_furniture(key) and counts[key] >= 50)
-    ]
-    return "\n".join(kept)
+    counts: Counter[str] = Counter()
+    for lines in pages:
+        counts.update({_furniture_key(line) for line in lines[:edge] + lines[-edge:]})
+    threshold = max(3, len(pages) // 4)
+    cleaned = []
+    for lines in pages:
+        top, bottom = set(range(edge)), set(range(len(lines) - edge, len(lines)))
+        kept = []
+        for i, line in enumerate(lines):
+            at_edge = i in top or i in bottom
+            key = _furniture_key(line)
+            if at_edge and (counts[key] >= threshold or re.fullmatch(r"[#ivxlc]{1,6}", key)):
+                continue  # repeated header/footer, or a bare page number like "72" or "iv"
+            kept.append(line)
+        cleaned.append(kept)
+    return cleaned
 
 
-def _looks_like_furniture(key: str) -> bool:
-    # Table rows (with " | ") are content even when they repeat: a column header such as
-    # "Year ended December 31, (in millions) | 2025 | 2024" says what the numbers mean.
-    return 12 <= len(key) < 80 and "|" not in key
+def _page_part(lines: list[str], pattern: re.Pattern[str] | None) -> str | None:
+    """The part named in the page's running header, e.g. 'Annex 3' (checked before the
+    header is stripped as furniture)."""
+    if pattern is None:
+        return None
+    for line in lines[:5]:
+        if m := pattern.match(line):
+            return m.group(1)
+    return None
 
 
-def _without_page_number(line: str) -> str:
-    """ "Bank of America 86" -> "Bank of America"; "86 Bank of America" -> "Bank of America"."""
-    return re.sub(r"^\d{1,3}(?: \| | )|(?: \| | )\d{1,3}$|^\d{1,3}$", "", line)
+def _heading(rest: str) -> str:
+    """The title part of a heading line.
+
+    'Approved sources of food. Food shall be...' -> 'Approved sources of food.'
+    A very long "title" is really a sentence that starts with a section number
+    ('§ 1. Subchapter F of chapter 2 of title 6 ...'), so it is cut short.
+    """
+    heading = rest.split(". ", 1)[0] + "." if ". " in rest else rest
+    if len(heading) > MAX_HEADING_CHARS:
+        heading = heading[:80].rsplit(" ", 1)[0] + "..."
+    return heading
 
 
-def parse_file(html_path: Path) -> dict[str, str]:
-    """Parse one downloaded filing and write its sections to data/processed/."""
-    sections = extract_sections(html_path.read_text(encoding="utf-8", errors="replace"))
-    out_dir = PROCESSED_DIR / html_path.parent.name / html_path.stem
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for name, body in sections.items():
-        file_name = name.lower().replace(" ", "_") + ".txt"  # item_1a.txt, item_7.txt...
-        (out_dir / file_name).write_text(body, encoding="utf-8")
-    return sections
+def split_sections(
+    pages: list[list[str]], parts: list[str | None], pattern: re.Pattern[str]
+) -> list[Section]:
+    """Walk the lines in order and start a new Section at every heading the regex finds."""
+    flat = [(page_no, line) for page_no, lines in enumerate(pages, start=1) for line in lines]
+    current = Section(section=None, heading=None)
+    sections = [current]
+    i = 0
+    while i < len(flat):
+        page_no, line = flat[i]
+        i += 1
+        m = pattern.match(line)
+        number = next((g for g in m.groups() if g), None) if m else None
+        rest = line[m.end() :].lstrip(" :.-").rstrip() if m else ""
+        # A real heading's title starts with a capital (or is on the next line).
+        # "201 and over" in a table, or a cross-reference that wraps to the start of a
+        # line ("3-501.19 and ..."), starts lowercase and is just text.
+        if number is None or (rest and not rest[0].isupper()):
+            current.add(page_no, line)
+            continue
+        part = parts[page_no - 1]
+        section_id = f"{part} {number}" if part else number
+        if section_id == current.section:  # e.g. "§81.10 Table 1." inside §81.10
+            current.add(page_no, line)
+            continue
+        heading = _heading(rest)
+        current = Section(section=section_id, heading=heading)
+        sections.append(current)
+        current.add(page_no, line)  # the heading line stays in the text too
+        # Headings that wrap onto the next line: "3-501.17 Ready-to-Eat, ... Date" "Marking."
+        # Stop at the next heading or at a subdivision such as "(a) Sidewalk Cafes."
+        while not heading.endswith(".") and i < len(flat):
+            next_page, next_line = flat[i]
+            if pattern.match(next_line) or next_line.startswith("(") or " | " in next_line:
+                break
+            if heading and len(next_line) >= 60:
+                break
+            heading = current.heading = _heading(f"{heading} {next_line}".strip())
+            current.add(next_page, next_line)
+            i += 1
+    return [s for s in sections if s.pages]
+
+
+def drop_table_of_contents(sections: list[Section]) -> list[Section]:
+    """Remove the copies of headings that a table of contents leaves behind.
+
+    1. When the same section id appears more than once, keep only the longest copy: the
+       real section has the text, the table-of-contents entry has (almost) none.
+    2. Drop sections that are only a heading line with no text under it (e.g. the Food
+       Code annexes list some sections just to keep the numbering).
+    """
+    longest: dict[str, Section] = {}
+    for s in sections:
+        if s.section and len(s.text) > len(longest.get(s.section, Section(None, None)).text):
+            longest[s.section] = s
+    kept = [s for s in sections if s.section is None or longest[s.section] is s]
+    return [s for s in kept if s.section is None or _body_chars(s) >= 20]
+
+
+def _body_chars(s: Section) -> int:
+    """Characters of text beyond the section number and heading."""
+    return len(s.text) - len(s.section or "") - len(s.heading or "")
+
+
+def parse_pdf(path: Path, options: dict[str, Any]) -> list[Section]:
+    tables = bool(options.get("tables"))
+    part_re = re.compile(options["part"]) if options.get("part") else None
+    with pymupdf.open(path) as doc:
+        raw = [page_lines(page, tables) for page in doc]
+    parts = [_page_part(lines, part_re) for lines in raw]
+    pages = strip_furniture(raw)
+    if not options.get("section"):  # no headings to find: one section, page by page
+        whole = Section(section=None, heading=None)
+        for page_no, lines in enumerate(pages, start=1):
+            for line in lines:
+                whole.add(page_no, line)
+        return [whole]
+    sections = split_sections(pages, parts, re.compile(options["section"]))
+    return drop_table_of_contents(sections)
+
+
+# =========================================================================== main
+
+
+def latest_documents(only: str | None) -> list[dict[str, Any]]:
+    """The newest version of each document, from the `documents` table."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT ON (jurisdiction, source) id, jurisdiction, source, version, "
+            "local_path, url FROM documents ORDER BY jurisdiction, source, retrieved_at DESC"
+        ).fetchall()
+    keys = ["id", "jurisdiction", "source", "version", "local_path", "url"]
+    docs = [dict(zip(keys, row, strict=True)) for row in rows]
+    return [d for d in docs if not only or d["source"] == only]
+
+
+def processed_path(doc: dict[str, Any]) -> Path:
+    """Where the parsed sections of a document are written: data/processed/{jur}/{file}.jsonl"""
+    return PROCESSED_DIR / doc["jurisdiction"] / (Path(doc["local_path"]).stem + ".jsonl")
+
+
+def parse_document(doc: dict[str, Any], options: dict[str, Any], ecfr_title: int | None):
+    path = PROJECT_DIR / doc["local_path"]
+    if path.suffix == ".xml":
+        assert ecfr_title is not None
+        sections = parse_ecfr(path, ecfr_title)
+    else:
+        sections = parse_pdf(path, options)
+    out = processed_path(doc)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8") as f:
+        for s in sections:
+            record = {"document_id": doc["id"], "source": doc["source"], **s.to_json()}
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return sections, out
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Split downloaded 10-Ks into sections")
-    parser.add_argument("files", nargs="*", type=Path, help="defaults to data/raw/*/*.html")
+    parser = argparse.ArgumentParser(description="Split downloaded documents into sections")
+    parser.add_argument("--only", help="just the document with this source name")
     args = parser.parse_args()
 
-    for html_path in args.files or sorted(RAW_DIR.glob("*/*.html")):
-        sections = parse_file(html_path)
-        sizes = ", ".join(f"{name}: {len(body) // 1000}k chars" for name, body in sections.items())
-        missing = [name for name in SECTIONS if name not in sections]
-        print(f"{html_path.parent.name} {html_path.stem}: {sizes}")
-        if missing:
-            print(f"    MISSING: {', '.join(missing)}")
+    manifest = {s.source: s for s in load_manifest()}
+    for doc in latest_documents(args.only):
+        entry = manifest.get(doc["source"])
+        options = (entry.parse if entry else None) or {}
+        ecfr_title = int(entry.ecfr["title"]) if entry and entry.ecfr else None
+        sections, out = parse_document(doc, options, ecfr_title)
+        chars = sum(len(s.text) for s in sections)
+        named = sum(1 for s in sections if s.section)
+        print(
+            f"{doc['source']:<34} {len(sections):>5} sections ({named} with an id), "
+            f"{chars:>9,} chars -> {out.relative_to(PROJECT_DIR).as_posix()}"
+        )
 
 
 if __name__ == "__main__":
