@@ -38,7 +38,9 @@ TOP_K = 5
 class LLMAnswer(BaseModel):
     """The shape the model must reply in (enforced by structured outputs)."""
 
-    answer: str = Field(description="The answer, citing sources as [n]")
+    answer: str = Field(
+        description="The answer, citing sources as [n], with the direct answer in **bold**"
+    )
     citation_ids: list[int] = Field(description="Every source number cited in the answer")
     confidence: Literal["high", "partial", "not_found"]
 

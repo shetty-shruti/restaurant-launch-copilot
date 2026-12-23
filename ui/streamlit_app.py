@@ -183,11 +183,12 @@ if result:
     st.markdown(result.answer)
 
     if result.citations:
-        st.subheader("Sources")
+        # Smaller than the answer, so the answer stays the focus.
+        st.markdown("##### Sources")
         for c in result.citations:
             num = f"[{c.id}] " if c.id is not None else ""
             link = f"[{citation_label(c)}]({c.url})" if c.url else citation_label(c)
-            st.markdown(f"{num}{link}" + (f"  \n:gray[{c.jurisdiction}]" if c.jurisdiction else ""))
+            st.caption(f"{num}{link}" + (f" · {c.jurisdiction}" if c.jurisdiction else ""))
     else:
         st.info("No citations were returned for this answer.")
 

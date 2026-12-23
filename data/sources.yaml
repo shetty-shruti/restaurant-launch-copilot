@@ -47,7 +47,7 @@ documents:
     file: fda-food-code-2026.pdf
     version: "2026"
     parse:
-      section: '^(\d-\d{3}\.\d{2})\s'
+      section: '^(\d-\d{3}\.\d{2,3})\s'  # 2 or 3 digits: 4-204.112 is its own section
       part: '^(Annex \d+)\.'
 
   # Only the two restaurant sections of Part 101 (the rest is packaged-food labelling).

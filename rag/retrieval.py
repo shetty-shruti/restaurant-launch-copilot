@@ -68,10 +68,17 @@ LIMIT %(k)s
 """
 
 
+# HNSW is approximate: it explores only ef_search candidates per query. pgvector's default
+# of 40 skipped ~4.5% of the true top-10 chunks in the eval (and which ones changed with each
+# index rebuild). 200 matched exact search on all 53 eval questions and still takes ms.
+HNSW_EF_SEARCH = 200
+
+
 def vector_search(query: str, k: int = 5, jurisdiction: str | None = None) -> list[SearchHit]:
     """The k chunks closest in meaning to `query`, nearest first."""
     vector = np.array(embed_query(query))
     with connect(vectors=True) as conn:
+        conn.execute(f"SET hnsw.ef_search = {HNSW_EF_SEARCH}")
         rows = conn.execute(
             SEARCH_SQL, {"q": vector, "layers": jurisdictions_for(jurisdiction), "k": k}
         ).fetchall()
