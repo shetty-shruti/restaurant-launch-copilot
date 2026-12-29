@@ -39,4 +39,5 @@ class AskResponse(BaseModel):
     retrieved: list[RetrievedChunk] = []
     confidence: Literal["high", "partial", "not_found", "unknown"] = "unknown"
     model: str | None = None  # the model that answered
+    input_tokens: int | None = None  # prompt size, to compare retrievers that send more text
     trace_url: str | None = None  # Langfuse trace for this question, if tracing is on

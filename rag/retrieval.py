@@ -18,8 +18,10 @@ rules, because all three apply. "us-ny-nyc" therefore searches us-ny-nyc + us-ny
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 
@@ -223,7 +225,191 @@ def hybrid_search(query: str, k: int = 5, jurisdiction: str | None = None) -> li
     return [SearchHit(*row) for row in rows]
 
 
-RETRIEVERS = {"vector": vector_search, "keyword": keyword_search, "hybrid": hybrid_search}
+# --- Section expansion ("vector-section") -------------------------------------------------
+#
+# Vector search finds the right section but often the wrong chunk of it: for "can I fry with
+# partially hydrogenated oil?" it returns the §81.08 chunk about documentation (it contains
+# those exact words) and misses the chunk before it, which holds the ban. The chunk is the
+# unit we *search*; it doesn't have to be the unit we *show the model*. So this retriever
+# searches chunks as before (same top 5, so it stays comparable with "vector"), then hands
+# the model the sections those chunks came from:
+#
+# 1. Group the hits by section: two hits from §81.50 become one source, not two.
+# 2. A section of up to SECTION_MAX_TOKENS goes in whole (98% of sections; the median is
+#    ~100 tokens). A longer one (21 CFR 101.11 is ~10,500) gets its first chunk, where
+#    definitions usually sit, plus each matched chunk and its neighbours, with "[...]" for
+#    the parts left out.
+# 3. All sources together stay under TOTAL_MAX_TOKENS. A section that doesn't fit what is
+#    left shrinks to its matched chunks and their neighbours, then to the matched chunks
+#    alone, and is dropped if even that doesn't fit (the top section always goes in).
+# 4. Chunks overlap by ~50 tokens, so the repeated words are removed when chunks are joined.
+#    The text is in reading order, and the parts search matched are marked, so the model
+#    (and a person reading the trace) can see which part triggered the match.
+
+SECTION_MAX_TOKENS = 3000
+TOTAL_MAX_TOKENS = 9000
+MATCH_START = "[search match]"
+MATCH_END = "[end of search match]"
+
+SECTION_CHUNKS_SQL = """
+SELECT id, chunk_index, page_start, page_end, url, content, token_count
+FROM chunks
+WHERE document_id = (SELECT document_id FROM chunks WHERE id = %(id)s)
+  AND section IS NOT DISTINCT FROM %(section)s
+ORDER BY chunk_index
+"""
+
+
+def _strip_overlap(previous: str, current: str, max_words: int = 150) -> str:
+    """`current` without the words it repeats from the end of `previous` (chunk overlap)."""
+    prev_words, cur_words = previous.split(), current.split()
+    for n in range(min(max_words, len(prev_words), len(cur_words)), 0, -1):
+        if prev_words[-n:] == cur_words[:n]:
+            return " ".join(cur_words[n:])
+    return current
+
+
+def _join_chunks(rows: list[tuple], keep: list[int], matched: set[int]) -> str:
+    """Bodies of rows[i] for i in `keep` (sorted), overlap removed, matches marked."""
+    parts: list[str] = []
+    previous_i = None
+    previous_body = ""
+    for i in keep:
+        body = re.sub(r"\s+", " ", rows[i][5].split("\n", 1)[-1]).strip()  # drop header line
+        if previous_i is not None and i == previous_i + 1:
+            text = _strip_overlap(previous_body, body)
+        else:
+            text = body
+            if previous_i is not None:
+                parts.append("[...]")
+        if i in matched:
+            text = f"{MATCH_START} {text} {MATCH_END}"
+        parts.append(text)
+        previous_i, previous_body = i, body
+    if keep and keep[-1] < len(rows) - 1:
+        parts.append("[...]")
+    return "\n".join(parts)
+
+
+def _tokens(rows: list[tuple], keep: list[int]) -> int:
+    return sum(rows[i][6] for i in keep)
+
+
+def expand_to_sections(hits: list[SearchHit]) -> list[SearchHit]:
+    """Turn chunk hits into section sources (see above).
+
+    Returns at most len(hits) sources, often fewer: hits from the same section are merged.
+    """
+    groups: dict[tuple[str, str | None], list[SearchHit]] = {}
+    for hit in hits:  # rank order; a section's place is that of its best chunk
+        groups.setdefault((hit.source, hit.section), []).append(hit)
+
+    out: list[SearchHit] = []
+    budget = TOTAL_MAX_TOKENS
+    with connect() as conn:
+        for group in groups.values():
+            best = group[0]
+            rows = conn.execute(
+                SECTION_CHUNKS_SQL, {"id": best.id, "section": best.section}
+            ).fetchall()
+            matched = {i for i, row in enumerate(rows) if row[0] in {h.id for h in group}}
+            near = sorted({j for i in matched for j in (i - 1, i, i + 1) if 0 <= j < len(rows)})
+            options = [
+                list(range(len(rows))),  # whole section
+                sorted({0, *near}),  # first chunk + matches and their neighbours
+                near,
+                sorted(matched),
+            ]
+            keep = next(
+                (
+                    o
+                    for o in options
+                    if (o is not options[0] or _tokens(rows, o) <= SECTION_MAX_TOKENS)
+                    and _tokens(rows, o) <= budget
+                ),
+                sorted(matched) if not out else None,  # the top section always goes in
+            )
+            if keep is None:
+                continue
+            budget -= _tokens(rows, keep)
+            header = best.content.split("\n", 1)[0]
+            pages = [p for i in keep for p in (rows[i][2], rows[i][3]) if p is not None]
+            out.append(
+                SearchHit(
+                    id=best.id,
+                    distance=best.distance,
+                    jurisdiction=best.jurisdiction,
+                    source=best.source,
+                    section=best.section,
+                    heading=best.heading,
+                    page_start=min(pages) if pages else None,
+                    page_end=max(pages) if pages else None,
+                    url=best.url,
+                    content=f"{header}\n{_join_chunks(rows, keep, matched)}",
+                )
+            )
+    return out
+
+
+def section_search(query: str, k: int = 5, jurisdiction: str | None = None) -> list[SearchHit]:
+    """Vector search for chunks, then hand over the sections they belong to."""
+    return expand_to_sections(vector_search(query, k=k, jurisdiction=jurisdiction))
+
+
+# --- Reranking ("vector-rerank") ----------------------------------------------------------
+#
+# Vector search compares two vectors made separately: one for the question, one for the
+# chunk. That is fast (one vector per chunk, computed once at indexing) but coarse: a single
+# vector must squeeze in everything a chunk says. A cross-encoder reads the question and the
+# chunk *together*, word against word, and outputs one relevance score. Much more accurate,
+# but it has to run once per (question, chunk) pair at question time, so it can't scan all
+# ~3,300 chunks. Hence two stages: vector search fetches RERANK_CANDIDATES chunks (cheap,
+# high recall), the cross-encoder re-sorts them (expensive, high precision), and the top k
+# go to the model. bge-reranker-base (~280M parameters) runs locally on the CPU: no API cost.
+#
+# `distance` stays the cosine distance from vector search; the order is the reranker's.
+
+RERANK_MODEL = "BAAI/bge-reranker-base"
+RERANK_CANDIDATES = 30
+
+
+@lru_cache
+def _reranker() -> Any:
+    from sentence_transformers import CrossEncoder  # lazy: loading torch takes seconds
+
+    return CrossEncoder(RERANK_MODEL, max_length=512)
+
+
+def rerank(query: str, hits: list[SearchHit], top_n: int = 5) -> list[SearchHit]:
+    """The top_n of `hits`, re-sorted by the cross-encoder's relevance score."""
+    if not hits:
+        return []
+    scores = _reranker().predict([(query, h.content) for h in hits], batch_size=16)
+    order = sorted(range(len(hits)), key=lambda i: -float(scores[i]))
+    return [hits[i] for i in order[:top_n]]
+
+
+def rerank_search(query: str, k: int = 5, jurisdiction: str | None = None) -> list[SearchHit]:
+    """Vector search for RERANK_CANDIDATES chunks, reranked by the cross-encoder, top k."""
+    candidates = vector_search(query, k=max(k, RERANK_CANDIDATES), jurisdiction=jurisdiction)
+    return rerank(query, candidates, top_n=k)
+
+
+def rerank_section_search(
+    query: str, k: int = 5, jurisdiction: str | None = None
+) -> list[SearchHit]:
+    """Reranked chunks, then hand over the sections they belong to."""
+    return expand_to_sections(rerank_search(query, k=k, jurisdiction=jurisdiction))
+
+
+RETRIEVERS = {
+    "vector": vector_search,
+    "keyword": keyword_search,
+    "hybrid": hybrid_search,
+    "vector-section": section_search,
+    "vector-rerank": rerank_search,
+    "vector-rerank-section": rerank_section_search,
+}
 
 
 def search(
@@ -236,11 +422,6 @@ def search(
     if name not in RETRIEVERS:
         raise ValueError(f"unknown retriever {name!r}; choose from {sorted(RETRIEVERS)}")
     return RETRIEVERS[name](query, k=k, jurisdiction=jurisdiction)
-
-
-def rerank(query: str, hits: list[SearchHit], top_n: int = 5) -> list[SearchHit]:
-    """Cross-encoder rerank, e.g. BAAI/bge-reranker-base."""
-    raise NotImplementedError("Weeks 2 to 3")
 
 
 if __name__ == "__main__":

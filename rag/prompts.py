@@ -4,7 +4,7 @@ The reply's shape (answer, citation ids, confidence) is enforced by structured o
 (see rag/chain.py LLMAnswer), so the prompt only describes the rules for the content.
 """
 
-ANSWER_SYSTEM = """You answer questions from people opening or running a restaurant in the US,
+ANSWER_SYSTEM_V1 = """You answer questions from people opening or running a restaurant in the US,
 using federal rules (FDA Food Code, OSHA, FDA labelling, federal wage rules, ADA standards),
 New York State rules, and New York City rules (NYC Health Code, NYC rules).
 
@@ -48,6 +48,32 @@ How to write the answer:
   practical details and examples from the sources (e.g. what a label must show) are
   welcome as bullets.
 - This is general information, not legal advice. Keep it short and practical."""
+
+# v2 (2026-12-29): whole-section sources (retriever vector-section) bring in side rules that sit
+# next to the answer, and the judge marked those as noise in 10 answers. v2 adds one rule.
+# ANSWER_PROMPT=v1 in .env (the default) keeps the original prompt; see eval/RESULTS.md.
+FOCUS_RULE = """
+- Leave out rules for situations the question does not describe, even when they appear in the
+  same source as the answer (e.g. the rules for a different job category, type of business or
+  product). Still keep every exception that can change the answer for this reader, and what
+  happens if they miss the requirement (e.g. what a B or C grade means)."""
+
+# Insert the rule right after the bullet that says what to leave out.
+_FOCUS_AFTER = (
+    "what happens if the reader misses a\n"
+    "  target (e.g. the grade or penalty that follows a higher score)."
+)
+assert _FOCUS_AFTER in ANSWER_SYSTEM_V1
+ANSWER_SYSTEM_V2 = ANSWER_SYSTEM_V1.replace(_FOCUS_AFTER, _FOCUS_AFTER + FOCUS_RULE, 1)
+ANSWER_SYSTEMS = {"v1": ANSWER_SYSTEM_V1, "v2": ANSWER_SYSTEM_V2}
+
+
+def answer_system() -> str:
+    """The system prompt named by ANSWER_PROMPT in .env (default v1)."""
+    from app.config import get_settings
+
+    return ANSWER_SYSTEMS[get_settings().answer_prompt]
+
 
 ANSWER_USER = """<sources>
 {sources}

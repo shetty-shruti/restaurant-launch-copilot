@@ -348,6 +348,7 @@ def main() -> None:
         config = {
             "answer_model": get_settings().llm_model_large,
             "retriever": args.retriever or get_settings().retriever,
+            "answer_prompt": get_settings().answer_prompt,
             "judge_model": args.judge_model,
             "rejudge_of": args.rejudge,
             "git_commit": _git_commit(),

@@ -31,7 +31,7 @@ from app.config import get_settings
 from app.schemas import AskRequest, AskResponse, Citation, RetrievedChunk
 from rag import tracing
 from rag.llm import get_llm_client
-from rag.prompts import ANSWER_SYSTEM, ANSWER_USER, SOURCE_BLOCK
+from rag.prompts import ANSWER_USER, SOURCE_BLOCK, answer_system
 from rag.retrieval import SearchHit, search
 
 TOP_K = 5
@@ -112,13 +112,14 @@ def answer(req: AskRequest, retriever: str | None = None) -> AskResponse:
 
         # 2-3. Prompt and generate
         prompt = build_prompt(req.question, hits)
+        system = answer_system()
         with tracing.observe(
             "llm-answer",
             as_type="generation",
             model=model,
-            input={"system": ANSWER_SYSTEM, "user": prompt},
+            input={"system": system, "user": prompt},
         ) as obs:
-            reply = get_llm_client().complete_json(ANSWER_SYSTEM, prompt, LLMAnswer, model=model)
+            reply = get_llm_client().complete_json(system, prompt, LLMAnswer, model=model)
             obs.update(
                 output=reply.parsed.model_dump(),
                 model=reply.model,
@@ -133,6 +134,7 @@ def answer(req: AskRequest, retriever: str | None = None) -> AskResponse:
             retrieved=[_retrieved(n, hit) for n, hit in enumerate(hits, start=1)],
             confidence=reply.parsed.confidence,
             model=reply.model,
+            input_tokens=reply.input_tokens,
             trace_url=tracing.current_trace_url(),
         )
         root.update(output=response.model_dump())

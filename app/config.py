@@ -15,9 +15,11 @@ class Settings(BaseSettings):
 
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384
-    # Which search /ask uses: "vector" (meaning only) or "hybrid" (keyword + vector, RRF).
-    # Set RETRIEVER=hybrid in .env to switch; see rag/retrieval.py and eval/RESULTS.md.
-    retriever: str = "vector"
+    # Which search /ask uses (rag/retrieval.py RETRIEVERS). Default since 2026-12-29:
+    # "vector-section" (vector search, then whole sections). "vector" is the old baseline.
+    retriever: str = "vector-section"
+    # Answer prompt version: "v2" (default since 2026-12-29, adds a focus rule) or "v1".
+    answer_prompt: str = "v2"
 
     database_url: str = "postgresql+psycopg://copilot:copilot@localhost:5432/copilot"
 

@@ -187,17 +187,22 @@ Columns in the printed table, each 0 to 1:
 | relev | relevance | Does it lead with what was asked, without history, side rules or disclaimers? |
 | c.pre / c.rec | citation precision / recall | Do the citations point at the gold sections, and cover them? (plain code, no LLM) |
 
-### Switch the app between vector and hybrid search
+### Switch the app's search and answer prompt
 
-`/ask` (and so the UI) uses vector search unless `.env` says otherwise. To use hybrid
-search (Postgres keyword search plus vector search, merged with reciprocal rank fusion),
-add or change this line in `.env`:
+Since 2026-12-29 `/ask` (and so the UI) uses `vector-section`: vector search for the top 5
+chunks, then the whole sections they come from (up to 3,000 tokens a section, 9,000 in all),
+with answer prompt `v2`. These two lines in `.env` choose them:
 
 ```
-RETRIEVER=hybrid
+RETRIEVER=vector-section
+ANSWER_PROMPT=v2
 ```
 
-`RETRIEVER=vector` (or no line at all) goes back to the default. Restart the API afterwards
+Other searches: `vector` (the old baseline: 5 chunks only), `hybrid` (keyword plus vector,
+merged with reciprocal rank fusion), `vector-rerank` (top 30 reranked by bge-reranker-base;
+adds ~8 s a question on a laptop CPU). `ANSWER_PROMPT=v1` is the original prompt, without the
+rule that leaves out side rules. To go back to the old baseline set `RETRIEVER=vector` and
+`ANSWER_PROMPT=v1`. Restart the API afterwards
 (`Ctrl+C`, then `uvicorn app.main:app --reload` again): `--reload` only watches `.py`
 files, not `.env`. The trace name in Langfuse shows which one ran (`vector-search` or
 `hybrid-search`).

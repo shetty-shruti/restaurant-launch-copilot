@@ -65,6 +65,8 @@ from rag.retrieval import (
     hybrid_search,
     jurisdictions_for,
     keyword_search,
+    rerank_search,
+    section_search,
     vector_search,
 )
 
@@ -102,6 +104,8 @@ RETRIEVERS = {
     "vector-exact": exact_vector_search,  # same ranking without the approximation
     "keyword": keyword_search,  # Postgres full-text only
     "hybrid": hybrid_search,  # keyword + vector, merged with RRF
+    "vector-section": section_search,  # vector hits expanded to their sections
+    "vector-rerank": rerank_search,  # top 30 by vector, reranked by a cross-encoder
 }  # rerank gets added here when it's built
 
 
