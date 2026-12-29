@@ -172,9 +172,12 @@ def page_lines(page: pymupdf.Page, tables: bool) -> list[str]:
                 cells = [text for cell in row.cells if (text := _cell_text(words, cell))]
                 if cells:
                     items.append((row.bbox[1], " | ".join(cells)))
-    # Text blocks outside every table (a block is a paragraph-ish group of lines).
+    # Text blocks outside every table (a block is a paragraph-ish group of lines). A block
+    # counts as inside a table only if most of it is: a heading just above a table can
+    # touch its box (Chapter 23 p39, "APPENDIX 23-C", overlaps by 3%) and must be kept.
     for x0, y0, x1, y1, text, *_ in page.get_text("blocks", sort=True):
-        if any(box.intersects(pymupdf.Rect(x0, y0, x1, y1)) for box in table_boxes):
+        block = pymupdf.Rect(x0, y0, x1, y1)
+        if any(abs(block & box) > 0.5 * abs(block) for box in table_boxes):
             continue
         for i, line in enumerate(text.splitlines()):
             items.append((y0 + i * 0.01, line))  # keep a block's lines in order

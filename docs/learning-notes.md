@@ -43,7 +43,16 @@ Hosted APIs (OpenAI text-embedding-3, Voyage, Cohere, Bedrock Titan): long input
 
 ## Retrieval and reranking
 
+How the 5 chunks are picked, by closeness in meaning
+Why the closest chunk isn't always the one with the answer (frying oil, §81.08)
+Small-to-big retrieval and its trade-off
+What hybrid search did and didn't improve
+
 ## Evaluation
+Search scores vs answer scores
+What the LLM judge compares, and why it's a different model
+Checking the judge against your own grades
+The 0.76 baseline, what caused the failures, and the 0.85 target
 
 ## Agents
 

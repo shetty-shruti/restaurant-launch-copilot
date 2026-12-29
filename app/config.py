@@ -15,6 +15,9 @@ class Settings(BaseSettings):
 
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384
+    # Which search /ask uses: "vector" (meaning only) or "hybrid" (keyword + vector, RRF).
+    # Set RETRIEVER=hybrid in .env to switch; see rag/retrieval.py and eval/RESULTS.md.
+    retriever: str = "vector"
 
     database_url: str = "postgresql+psycopg://copilot:copilot@localhost:5432/copilot"
 

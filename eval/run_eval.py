@@ -59,7 +59,14 @@ from app.config import get_settings
 from app.db import connect
 from rag.chunking import CHUNK_TOKENS, OVERLAP_TOKENS
 from rag.embeddings import embed_query
-from rag.retrieval import SEARCH_SQL, SearchHit, jurisdictions_for, vector_search
+from rag.retrieval import (
+    SEARCH_SQL,
+    SearchHit,
+    hybrid_search,
+    jurisdictions_for,
+    keyword_search,
+    vector_search,
+)
 
 EVAL_DIR = Path(__file__).parent
 DATASET = EVAL_DIR / "dataset.jsonl"
@@ -91,9 +98,11 @@ def exact_vector_search(query: str, k: int = 5, jurisdiction: str | None = None)
 
 
 RETRIEVERS = {
-    "vector": vector_search,  # what the app does today (HNSW, approximate)
+    "vector": vector_search,  # what the app does by default (HNSW, approximate)
     "vector-exact": exact_vector_search,  # same ranking without the approximation
-}  # hybrid / rerank get added here as they're built
+    "keyword": keyword_search,  # Postgres full-text only
+    "hybrid": hybrid_search,  # keyword + vector, merged with RRF
+}  # rerank gets added here when it's built
 
 
 @dataclass

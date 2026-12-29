@@ -9,23 +9,19 @@ environment to point it somewhere other than http://localhost:8000.
 
 from __future__ import annotations
 
+import html
 import os
+import re
 from dataclasses import dataclass, field
 
 import httpx
 import streamlit as st
+from cities import find_city
 from dotenv import load_dotenv
 
 load_dotenv()
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
 TIMEOUT_S = 120
-
-JURISDICTIONS = {
-    "New York City (+ NY State + federal)": "us-ny-nyc",
-    "NY State (+ federal)": "us-ny",
-    "Federal only": "federal",
-    "Everything": None,
-}
 
 
 @dataclass
@@ -39,6 +35,37 @@ class UICitation:
     page_end: int | None
     url: str
     snippet: str
+
+
+CITE_RE = re.compile(r"\[(\d+)\]")
+BOLD_RE = re.compile(r"\*\*([^*\[\]]+)\*\*")
+
+
+def render_answer(result: UIAnswer) -> str:
+    """Answer markdown with each [n] shown as a small superscript link to its source.
+
+    The answer text keeps its [n] markers (the judge and citation code rely on them); only
+    the display changes. Everything else is HTML-escaped, so only our <sup>/<a> tags are raw.
+    """
+    by_id = {c.id: c for c in result.citations if c.id is not None}
+    # Escape HTML, and $ so Streamlit does not read "$11.35 ... $5.65" as LaTeX.
+    text = html.escape(result.answer, quote=False).replace("$", "\\$")
+
+    def cite(m: re.Match[str]) -> str:
+        n = int(m.group(1))
+        c = by_id.get(n)
+        style = "color: gray; text-decoration: none; font-size: 0.75em"
+        if c is None or not c.url:
+            return f'<sup style="color: gray; font-size: 0.75em; line-height: 0">[{n}]</sup>'
+        title = html.escape(citation_label(c))
+        url = html.escape(c.url)
+        return (
+            f'<sup><a href="{url}" target="_blank" title="{title}" style="{style}">[{n}]</a></sup>'
+        )
+
+    text = CITE_RE.sub(cite, text)
+    # Colour the bolded direct answer with a theme-aware accent (light and dark mode).
+    return BOLD_RE.sub(r":blue[**\1**]", text)
 
 
 @dataclass
@@ -121,10 +148,11 @@ def ask(question: str, jurisdiction: str | None) -> UIAnswer:
 
 
 def citation_label(c: UICitation) -> str:
-    parts = [c.source]
+    label = c.source
     if c.section:
-        parts.append(f"§{c.section}")
-    label = " ".join(parts)
+        # "Annex 3 8-501.20" reads as "Annex 3, 8-501.20"; plain section numbers get a §.
+        annex = re.match(r"(Annex \d+)\s+(.+)", c.section)
+        label += f", {annex[1]}, {annex[2]}" if annex else f" §{c.section}"
     if c.heading:
         label += f" ({c.heading})"
     if c.page_start:
@@ -136,59 +164,33 @@ def citation_label(c: UICitation) -> str:
 
 
 CONFIDENCE_BADGE = {
-    "high": ":green-badge[high confidence]",
-    "partial": ":orange-badge[partial answer]",
-    "not_found": ":red-badge[not found in sources]",
+    "high": ":green-badge[:material/check_circle: High confidence]",
+    "partial": ":orange-badge[:material/error: Partial answer]",
+    "not_found": ":red-badge[:material/help: Not found in the sources]",
 }
 
+JURISDICTION_LABEL = {"us-ny-nyc": "New York City", "us-ny": "New York State", "federal": "Federal"}
 
-# ---------------------------------------------------------------- page
 
-st.set_page_config(page_title="Restaurant Launch Copilot", page_icon="🍽️")
-st.title("Restaurant Launch Copilot")
-st.caption("Cited answers from NYC, New York State and federal food rules.")
-
-with st.sidebar:
-    scope = st.selectbox("Search in", list(JURISDICTIONS), index=0)
-    show_chunks = st.checkbox("Show retrieved chunks", value=False)
-    st.caption(f"API: {API_URL}")
-
-with st.form("ask"):
-    question = st.text_area(
-        "Your question",
-        placeholder="At what temperature must cold food be held in NYC?",
-        height=80,
-    )
-    submitted = st.form_submit_button("Ask", type="primary")
-
-if submitted:
-    if len(question.strip()) < 3:
-        st.warning("Please type a question (at least 3 characters).")
-    else:
-        with st.spinner("Searching the rules and writing an answer..."):
-            try:
-                st.session_state["result"] = ask(question.strip(), JURISDICTIONS[scope])
-            except httpx.ConnectError:
-                st.error(f"Can't reach the API at {API_URL}. Is it running? Try: make api")
-                st.session_state.pop("result", None)
-            except (httpx.HTTPError, RuntimeError) as exc:
-                st.error(str(exc))
-                st.session_state.pop("result", None)
-
-result: UIAnswer | None = st.session_state.get("result")
-if result:
-    st.subheader("Answer")
-    if result.confidence in CONFIDENCE_BADGE:
-        st.markdown(CONFIDENCE_BADGE[result.confidence])
-    st.markdown(result.answer)
+def show_result(result: UIAnswer) -> None:
+    with st.container(border=True):
+        badge = CONFIDENCE_BADGE.get(result.confidence or "", "")
+        st.markdown(f"#### Answer &nbsp; {badge}")
+        st.markdown(render_answer(result), unsafe_allow_html=True)
+        st.caption(
+            ":material/info: General information, not legal advice. Confirm with the "
+            "relevant agency before acting on this."
+        )
 
     if result.citations:
-        # Smaller than the answer, so the answer stays the focus.
-        st.markdown("##### Sources")
+        # One small block, so the sources stay quieter than the answer.
+        lines = []
         for c in result.citations:
             num = f"[{c.id}] " if c.id is not None else ""
             link = f"[{citation_label(c)}]({c.url})" if c.url else citation_label(c)
-            st.caption(f"{num}{link}" + (f" · {c.jurisdiction}" if c.jurisdiction else ""))
+            where = JURISDICTION_LABEL.get(c.jurisdiction or "", c.jurisdiction or "")
+            lines.append(f"{num}{link}" + (f" · {where}" if where else ""))
+        st.caption("**Sources**  \n" + "  \n".join(lines))
     else:
         st.info("No citations were returned for this answer.")
 
@@ -223,3 +225,76 @@ if result:
         meta.append(f"[Langfuse trace]({result.trace_url})")
     if meta:
         st.caption(" · ".join(meta))
+
+
+# ---------------------------------------------------------------- page
+
+st.set_page_config(page_title="Restaurant Launch Copilot", page_icon="🍽️")
+# Fork, plate and knife drawn inline: it scales with the heading and uses the text colour,
+# so it stays sharp in light and dark mode (the 🍽️ emoji rendered small and washed out on
+# Windows).
+PLATE_ICON = (
+    '<svg viewBox="0 0 64 40" height="0.95em" aria-hidden="true" fill="none" '
+    'stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" '
+    'style="vertical-align: -0.12em; margin-right: 0.3em">'
+    # fork: three tines, a curved neck, the handle
+    '<path d="M5 3v10M9 3v10M13 3v10M5 13q4 5 8 0M9 16v21" stroke-width="2.6"/>'
+    # plate: rim and inner well
+    '<circle cx="32" cy="20" r="15.5" stroke-width="3"/>'
+    '<circle cx="32" cy="20" r="9.5" stroke-width="1.6" opacity="0.6"/>'
+    # knife: blade and handle
+    '<path d="M55 3c5 4 5.5 13 1 17h-1z" fill="currentColor" stroke-width="1.6"/>'
+    '<path d="M55.5 20v17" stroke-width="2.6"/>'
+    "</svg>"
+)
+st.markdown(f"# {PLATE_ICON}Restaurant Launch Copilot", unsafe_allow_html=True)
+# Answers bold their key phrase. Streamlit draws <strong> at weight 600, which barely shows
+# against white-on-dark text, so use the font's full bold.
+st.html("<style>[data-testid='stMarkdownContainer'] strong { font-weight: 800; }</style>")
+st.caption("Cited answers from NYC, New York State and federal food rules.")
+
+with st.sidebar:
+    show_chunks = st.checkbox("Show retrieved chunks", value=False)
+    st.caption(f"API: {API_URL}")
+
+with st.form("ask"):
+    question = st.text_area(
+        "Your question",
+        placeholder="At what temperature must cold food be held in NYC?",
+        height=80,
+        label_visibility="collapsed",
+    )
+    submitted = st.form_submit_button("Ask", type="primary", icon=":material/search:")
+
+# A new question must clear the old answer at once, not leave it faded until the new one
+# arrives. The answer lives in its own slot (`out`), which this run fills with an empty
+# element straight away; the spinner sits in a separate slot (`status`) so the two updates
+# are not merged into one.
+status = st.empty()
+out = st.empty()
+if submitted:
+    st.session_state.pop("result", None)
+    city, missing = find_city(question)
+    if len(question.strip()) < 3:
+        status.warning("Please type a question (at least 3 characters).")
+    elif city is None:
+        status.info(
+            f"{missing} isn't covered yet. Only New York City rules are loaded so far.",
+            icon=":material/location_off:",
+        )
+    else:
+        st.session_state["city"] = city.name
+        with status.container(), st.spinner(f"Searching {city.name} rules..."):
+            try:
+                st.session_state["result"] = ask(question.strip(), city.jurisdiction)
+            except httpx.ConnectError:
+                st.error(f"Can't reach the API at {API_URL}. Is it running? Try: make api")
+            except (httpx.HTTPError, RuntimeError) as exc:
+                st.error(str(exc))
+
+result: UIAnswer | None = st.session_state.get("result")
+if result:
+    with out.container():
+        city_name = st.session_state.get("city", "New York City")
+        st.caption(f":material/location_on: {city_name} · city, state and federal rules")
+        show_result(result)

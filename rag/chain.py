@@ -4,8 +4,9 @@
 
 The chain, step by step:
 
-1. Retrieve: vector_search finds the 5 chunks closest to the question, from the city,
-   its state and federal layers (rag/retrieval.py).
+1. Retrieve: search finds the 5 best chunks for the question, from the city, its state
+   and federal layers (rag/retrieval.py). Vector search by default; RETRIEVER=hybrid in
+   .env adds keyword search.
 2. Build the prompt: number the chunks [1]..[5] inside <sources> tags. The model may only
    use those, and must cite them by number. The delimiters also mark the chunks as data,
    so text inside a document cannot act as instructions (prompt-injection defence).
@@ -21,6 +22,7 @@ Every step is traced in Langfuse when the keys are set (rag/tracing.py).
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -30,7 +32,7 @@ from app.schemas import AskRequest, AskResponse, Citation, RetrievedChunk
 from rag import tracing
 from rag.llm import get_llm_client
 from rag.prompts import ANSWER_SYSTEM, ANSWER_USER, SOURCE_BLOCK
-from rag.retrieval import SearchHit, vector_search
+from rag.retrieval import SearchHit, search
 
 TOP_K = 5
 
@@ -54,12 +56,14 @@ def _label(hit: SearchHit) -> str:
     return f"{hit.source} {hit.section or ''} ({hit.jurisdiction}{pages})".replace("  ", " ")
 
 
-def build_prompt(question: str, hits: list[SearchHit]) -> str:
+def build_prompt(question: str, hits: list[SearchHit], today: date | None = None) -> str:
     sources = "\n\n".join(
         SOURCE_BLOCK.format(n=n, label=_label(hit), content=hit.content)
         for n, hit in enumerate(hits, start=1)
     )
-    return ANSWER_USER.format(sources=sources, question=question)
+    # Today's date lets the model pick the rate in force now from date-stamped tables.
+    today = today or date.today()
+    return ANSWER_USER.format(sources=sources, question=question, today=today.isoformat())
 
 
 def _citation(n: int, hit: SearchHit) -> Citation:
@@ -86,13 +90,15 @@ def _retrieved(n: int, hit: SearchHit) -> RetrievedChunk:
     )
 
 
-def answer(req: AskRequest) -> AskResponse:
+def answer(req: AskRequest, retriever: str | None = None) -> AskResponse:
+    """`retriever` overrides settings.retriever (the eval uses it to compare searches)."""
     settings = get_settings()
     model = settings.llm_model_large
+    retriever = retriever or settings.retriever
     with tracing.observe("ask", input=req.model_dump()) as root:
         # 1. Retrieve
-        with tracing.observe("vector-search", as_type="retriever", input=req.question) as obs:
-            hits = vector_search(req.question, k=TOP_K, jurisdiction=req.jurisdiction)
+        with tracing.observe(f"{retriever}-search", as_type="retriever", input=req.question) as obs:
+            hits = search(req.question, k=TOP_K, jurisdiction=req.jurisdiction, retriever=retriever)
             obs.update(
                 output=[
                     {"n": n, "source": h.source, "section": h.section, "distance": h.distance}

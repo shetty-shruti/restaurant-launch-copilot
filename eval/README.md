@@ -4,8 +4,14 @@
     python -m eval.run_eval --label hybrid      # name a run after the experiment
     python -m eval.run_eval --show q033         # what came back for one question (* = gold)
     python -m eval.run_eval --retriever vector-exact   # no HNSW approximation: use to compare experiments
+    python -m eval.run_eval --retriever hybrid  # keyword + vector (RRF); also: keyword
 
-Metric definitions are in the docstring of `run_eval.py`. Results per experiment: `RESULTS.md`.
+    python -m eval.judge --ids q001,q033        # answer quality: /ask answers, scored by an LLM judge
+    python -m eval.judge                        # all questions: 2 Claude calls each (answer + judge)
+    python -m eval.judge --retriever hybrid     # same, with /ask using hybrid search
+    python -m eval.judge --rejudge eval/runs/<run>.json   # re-score saved answers (judge calls only)
+
+Metric definitions are in the docstrings of `run_eval.py` (retrieval) and `judge.py` (answers). Results per experiment: `RESULTS.md`.
 
 ## dataset.jsonl
 
@@ -28,7 +34,8 @@ One question per line:
   (answered from inspection data) comes with the SQL tool later.
 - `tags`: `known_miss:*` for the week 1 failures, `vocab_gap` (question words differ from the
   rule's words), `needs_both`, `table`, `distractor`, `out_of_scope:21cfr101` (the rest of
-  Part 101 is deliberately not indexed).
+  Part 101 is deliberately not indexed), `definition_chunk_missed` (the gold section is found,
+  but not the chunk with the definition the answer depends on: hit@5 passes, correctness fails).
 
 Expected answers were written from the indexed text; review them before trusting
 correctness scores built on them.

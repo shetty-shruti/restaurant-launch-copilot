@@ -78,6 +78,9 @@ See [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
 
+Day-to-day start and stop steps on Windows, and the commands for the smoke test,
+evals and re-indexing: [docs/running-the-app.md](docs/running-the-app.md).
+
 ```bash
 cp .env.example .env        # fill in your LLM and Langfuse keys
 uv sync                     # install Python deps (Python 3.12)
