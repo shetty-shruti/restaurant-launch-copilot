@@ -119,6 +119,51 @@ trace keeps the model's own numbers.
 If the page shows `ImportError ... from 'cities'` after an update, stop Streamlit
 (`Ctrl+C`) and start it again: it keeps old helper modules loaded until restarted.
 
+### Agent or plain RAG
+
+Since 2026-12-31 `/ask` answers with the **agent** (`agent/`, LangGraph) unless told
+otherwise. The agent plans first, then uses the rules search, the NYC inspection data, or
+both, writes one answer, checks it against its sources and rewrites it once if the check
+fails. So the page can also answer questions like "What are the most common violations in
+the Bronx?", which plain RAG can't.
+
+The sidebar's **Answer with** switch picks one for the next question. It starts on
+`ANSWER_MODE` in `.env`, which is also what `/ask` uses when a request doesn't say:
+
+```
+ANSWER_MODE=agent
+```
+
+`ANSWER_MODE=rag` is the plain retrieve-then-answer chain (`rag/chain.py`), unchanged: the
+one the eval scores describe. Restart the API and the UI after changing `.env`.
+
+What changes on the page with the agent:
+
+- An inspection data table is a source like a rule section: "NYC inspection data (violation
+  by borough, code 02G, all boroughs, inspections from ... to ...)", linked to the dataset
+  on NYC Open Data.
+- A one-line warning under the answer, only when it is less certain than it looks: the check
+  still failed after the rewrite, the check didn't run, or a lookup failed.
+- **How the agent answered**, under the sources, only with `SHOW_AGENT_DETAILS=true` in
+  `.env` (restart Streamlit): its plan, whether the answer passed the check or was
+  rewritten, anything skipped or failed, and the tokens and estimated cost. The same
+  details are always on the question's Langfuse trace: the `ask-agent` trace has them as
+  metadata, with one child per step (`plan`, `search_rules`, `query_data`, `write_answer`,
+  `verify`) showing its output, model and tokens. A failed check's reasons are in `verify`.
+- It takes longer: 10 to 40 seconds a question, up to about 2.5 minutes. The page waits up
+  to 4 minutes.
+- Inspection data covers New York City only; for another city the agent answers from rules
+  and says so.
+
+Cost, at list prices: about 1 cent for an inspection-data question, about 4 cents with
+rules, about 8 when the answer is rewritten. Plain RAG is about 4 cents. The agent's limits
+(time per call, backup model, token budget) are in `agent/limits.py`; `.env` sets
+`AGENT_TOKEN_BUDGET` (90000) and `AGENT_MAX_STEPS` (8). `LLM_TIMEOUT_S` (120) and
+`LLM_MAX_RETRIES` (2) set the plain chain's time per call and retries.
+
+From the terminal (Claude): `python -m agent.graph --model "How often is cold food cited in
+Queens, and at what temperature?"` prints each step as it runs.
+
 ## Stop everything
 
 1. In the API and UI windows, press `Ctrl+C`.

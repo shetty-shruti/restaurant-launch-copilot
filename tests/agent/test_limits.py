@@ -164,7 +164,7 @@ def test_a_failed_tool_is_noted_and_the_answer_still_comes(monkeypatch):
 
 
 def test_no_rewrite_when_the_budget_has_no_room(monkeypatch, one_rule):
-    monkeypatch.setattr(limits, "TOKEN_BUDGET", 30_000)
+    monkeypatch.setattr(limits, "token_budget", lambda: 30_000)
     writer = TokenWriter(tokens_in=20_000)
     state = graph.build_graph(writer=writer, verifier=FailingChecker()).invoke({"question": "q"})
     assert writer.calls == 1
@@ -178,7 +178,7 @@ def test_rewrite_when_the_budget_has_room(monkeypatch, one_rule):
 
 
 def test_claim_check_skipped_when_over_budget(monkeypatch, one_rule):
-    monkeypatch.setattr(limits, "TOKEN_BUDGET", 20_500)
+    monkeypatch.setattr(limits, "token_budget", lambda: 20_500)
     state = graph.build_graph(writer=TokenWriter(20_000), verifier=FailingChecker()).invoke(
         {"question": "q"}
     )

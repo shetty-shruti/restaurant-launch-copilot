@@ -16,6 +16,7 @@ data/raw/*
 data/processed/
 eval/runs/*
 !eval/runs/.gitkeep
+agent/runs/
 
 # Go
 ingestion-service/bin/

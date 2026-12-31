@@ -42,11 +42,14 @@ from agent.answer import ListWriter, ModelWriter
 from agent.planner import KeywordPlanner, ModelPlanner
 from agent.state import AgentState
 from agent.verifier import ModelVerifier, NumberVerifier
+from app.config import get_settings
 
-MAX_STEPS = 8  # nodes per question, counting plan and answer; settings.agent_max_steps later
+# Nodes per question, counting plan, answer and check: AGENT_MAX_STEPS in .env (default 8).
+MAX_STEPS = get_settings().agent_max_steps
 
 
 MAX_REWRITES = 1
+NYC = "us-ny-nyc"  # the only city with inspection data loaded
 
 
 def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER, verifier=None):
@@ -74,6 +77,7 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
                 "fell_back": result.fell_back,
                 "input_tokens": result.input_tokens,
                 "output_tokens": result.output_tokens,
+                "model": getattr(result, "model", None),
             },
             "steps": 1,
         }
@@ -84,8 +88,15 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
         # that is what the app's search was tuned on. Otherwise each step uses its own text.
         only_rules = len(state["plan"]) == 1
         query = state["question"] if only_rules else step["search"]
+        # The city picked on the screen (AskRequest.jurisdiction); without one, the tool's
+        # default (New York City). None searches every layer.
         try:
-            hits = tools.search_rules(query, retriever=retriever)
+            if "jurisdiction" in state:
+                hits = tools.search_rules(
+                    query, retriever=retriever, jurisdiction=state["jurisdiction"]
+                )
+            else:
+                hits = tools.search_rules(query, retriever=retriever)
         except Exception as exc:  # noqa: BLE001  answer from the other steps, say what failed
             return {"errors": [f"rules search failed: {exc}"], "done": 1, "steps": 1}
         result = {"tool": "search_rules", "step": step, "query": query, "hits": hits}
@@ -93,6 +104,12 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
 
     def query_data(state: AgentState) -> dict:
         step = state["plan"][state.get("done", 0)]
+        if state.get("jurisdiction", NYC) != NYC:
+            return {
+                "errors": ["the inspection data covers New York City only, so it was not used"],
+                "done": 1,
+                "steps": 1,
+            }
         values = {k: v for k, v in step.items() if k != "kind"}
         try:
             stats = tools.get_inspection_stats(**values)  # has its own 15 s SQL timeout
@@ -112,7 +129,7 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
         verdict = state.get("verdict")
         feedback = verdict["feedback"] if verdict and not verdict["passed"] else None
         # The writer may use what is left of the budget, less room for its reply (~1,500).
-        room = limits.TOKEN_BUDGET - state.get("tokens", 0) - 1500
+        room = limits.token_budget() - state.get("tokens", 0) - 1500
         result = writer.write(
             state["question"], state.get("tool_results", []), feedback, max_input_tokens=room
         )
@@ -155,10 +172,10 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
 
     def out_of_room(state: AgentState, tokens_needed: int) -> str | None:
         """Why an optional step can't run (budget or deadline), or None if it can."""
-        if state.get("tokens", 0) + tokens_needed > limits.TOKEN_BUDGET:
+        if state.get("tokens", 0) + tokens_needed > limits.token_budget():
             return (
                 f"needs about {tokens_needed:,} tokens, {state.get('tokens', 0):,} of "
-                f"{limits.TOKEN_BUDGET:,} used"
+                f"{limits.token_budget():,} used"
             )
         if past_deadline(state):
             return f"past the {limits.DEADLINE_S:.0f} s deadline"
@@ -210,7 +227,7 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
     # ------------------------------------------------------------------- wiring
     graph = StateGraph(AgentState)
     for node in (plan, search_rules, query_data, write_answer, verify, skip_rewrite, decline):
-        graph.add_node(node.__name__, node)
+        graph.add_node(node.__name__, traced(node))
     graph.add_edge(START, "plan")
     for source in ("plan", "search_rules", "query_data"):
         graph.add_conditional_edges(source, next_step, routes)
@@ -223,6 +240,62 @@ def build_graph(planner=None, writer=None, retriever: str = tools.FREE_RETRIEVER
     graph.add_edge("skip_rewrite", END)
     graph.add_edge("decline", END)
     return graph.compile()
+
+
+# ----------------------------------------------------------------------- tracing
+# Each node is one step in the question's Langfuse trace, under "ask-agent" (agent/api.py):
+# the plan, each tool with what it found, each answer and each check, with model and tokens.
+# Without Langfuse keys rag.tracing does nothing.
+
+TRACE_TYPES = {"plan": "generation", "search_rules": "retriever", "query_data": "tool",
+               "write_answer": "generation", "verify": "generation"}  # fmt: skip
+
+
+def trace_fields(name: str, state: AgentState, out: dict) -> dict:
+    """What the trace shows for one node's step: output, and model and tokens for calls."""
+
+    def call(info: dict) -> dict:
+        usage = {"input": info["input_tokens"], "output": info["output_tokens"]}
+        return {"model": info.get("model"), "usage_details": usage}
+
+    fields: dict = {"output": out.get("errors") or out.get("skipped") or None}
+    if name == "plan":
+        fields = {"output": out["plan"], "metadata": out["plan_info"], **call(out["plan_info"])}
+    elif name == "search_rules" and out.get("tool_results"):
+        hits = out["tool_results"][0]["hits"]
+        fields["output"] = [f"{h['source']} {h['section'] or ''}".strip() for h in hits]
+    elif name == "query_data" and out.get("tool_results"):
+        result = out["tool_results"][0]
+        fields["output"] = {"step": result["step"], "rows": len(result["rows"])}
+    elif name == "write_answer":
+        info = out["answer_info"]
+        meta = {**info, "rewrite": bool(out["rewrites"])}
+        fields = {"output": out["answer"], "metadata": meta, **call(info)}
+    elif name == "verify":
+        v = out["verdict"]
+        keys = ("passed", "unsourced_numbers", "claims", "missed", "feedback", "skipped", "error")
+        fields = {"output": {k: v[k] for k in keys}, **call(v)}
+    return {k: val for k, val in fields.items() if val is not None}
+
+
+def traced(node):
+    from rag import tracing
+
+    name = node.__name__
+
+    def run_node(state: AgentState) -> dict:
+        step = (
+            state["plan"][state.get("done", 0)] if name in ("search_rules", "query_data") else None
+        )
+        with tracing.observe(
+            name, as_type=TRACE_TYPES.get(name, "span"), input=step or state["question"]
+        ) as obs:
+            out = node(state)
+            obs.update(**trace_fields(name, state, out))
+        return out
+
+    run_node.__name__ = name
+    return run_node
 
 
 def run(question: str, planner=None, writer=None, retriever=tools.FREE_RETRIEVER) -> AgentState:

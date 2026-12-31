@@ -39,8 +39,19 @@ class Settings(BaseSettings):
     kafka_topic_indexed: str = "inspections.indexed"
     kafka_topic_dlq: str = "inspections.dlq"
 
+    # What /ask answers with: "agent" (the LangGraph agent in agent/: plans, uses the rules
+    # search and the NYC inspection data, checks its answer) or "rag" (the plain
+    # retrieve-then-answer chain in rag/chain.py, which the eval scores describe).
+    # A request can pick one itself (AskRequest.mode).
+    answer_mode: str = "agent"
+    # Model calls: seconds per attempt, and retries (agent/limits.py sets its own per call).
+    llm_timeout_s: float = 120.0
+    llm_max_retries: int = 2
+
     agent_max_steps: int = 8
-    agent_token_budget: int = 20000
+    # Tokens (in and out, every call) one agent question may use. A full run with a rewrite
+    # is about 86,000: one rules answer alone reads about 20,000 (agent/limits.py).
+    agent_token_budget: int = 90000
 
     @property
     def city_list(self) -> list[str]:

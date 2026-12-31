@@ -13,21 +13,21 @@ Every model call in the agent (planner, answer writer, verifier) goes through ca
   The writer's backup is Haiku: a weaker answer beats none, and the verifier still checks
   it. Errors no model gets past are raised at once: a bad request, a bad API key, or the
   spend limit reached.
-- Token budget. TOKEN_BUDGET is how many tokens (in and out, all calls) one question may
-  use. The planner and the first answer always run; the verifier and the rewrite run only
-  while the budget has room for them (see graph.py). A full run, with a rewrite and its
-  check, is about 86,000 tokens, almost all of it the 20,000-token rule text read 4 times.
+- Token budget. AGENT_TOKEN_BUDGET (app/config.py, default 90,000) is how many tokens
+  (in and out, all calls) one question may use. The planner and the first answer always
+  run; the verifier and the rewrite run only while the budget has room (see graph.py).
+  A full run, with a rewrite and its check, is about 86,000 tokens, almost all of it the
+  20,000-token rule text read 4 times.
 
 The question also has a deadline (DEADLINE_S): past it, the graph skips the optional steps
 (check and rewrite) and returns what it has.
 
-rag/llm.py is not changed: call_model takes the app's client and, for the Anthropic one,
-uses a copy of its SDK client with the agent's timeout and retries.
+call_model takes the app's client (rag/llm.py) and, for the Anthropic one, uses a copy with
+the agent's timeout and retries (AnthropicClient.with_limits).
 """
 
 from __future__ import annotations
 
-import copy
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -39,13 +39,15 @@ logger = logging.getLogger(__name__)
 
 TIMEOUTS = {"plan": 30.0, "answer": 90.0, "verify": 60.0}  # seconds per attempt
 RETRIES = 2
-TOKEN_BUDGET = 90_000  # per question; app/config.py has agent_token_budget = 20000, see below
 DEADLINE_S = 150.0  # per question
 CHARS_PER_TOKEN = 2.7  # measured on this project's prompts (2.4 to 3.0)
 
-# settings.agent_token_budget (20,000) is too small for the agent as built: one rules
-# answer alone reads about 20,000 tokens. Changing it means editing app/config.py, which
-# waits for the eval commit; until then the agent uses TOKEN_BUDGET.
+
+def token_budget() -> int:
+    """Tokens one question may use: AGENT_TOKEN_BUDGET in .env (default 90,000)."""
+    from app.config import get_settings
+
+    return get_settings().agent_token_budget
 
 
 def estimate_tokens(*texts: str) -> int:
@@ -92,9 +94,7 @@ def _client(kind: str):
     base = get_llm_client()
     if not isinstance(base, AnthropicClient):
         return base  # another provider, or a test's fake client
-    client = copy.copy(base)  # shallow: shares nothing we change
-    client._client = base._client.with_options(timeout=TIMEOUTS[kind], max_retries=RETRIES)
-    return client
+    return base.with_limits(TIMEOUTS[kind], RETRIES)
 
 
 def call_model(kind: str, system: str, user: str, schema, *, model: str, effort=None) -> Call:

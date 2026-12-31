@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 from agent import verifier
-from agent.verifier import ClaimCheck, ModelVerifier, NumberVerifier, numbers
+from agent.verifier import ClaimCheck, ModelVerifier, NumberVerifier, numbers, unsourced_numbers
 
 SOURCES = [
     {"label": "NYC inspection data: violation_by_borough, code 02G, all boroughs, "
@@ -83,3 +83,49 @@ def test_model_failure_keeps_the_free_check(monkeypatch):
     )
     v = ModelVerifier().check("q", "Hold at 41°F [2].", "high", SOURCES)
     assert v.passed and "overloaded" in v.error
+
+
+TOP10 = {
+    "label": "NYC inspection data: top_violations, Bronx, "
+    "inspections from 2022-08-24 to 2026-11-18",
+    "content": "violation_code | description | critical | inspections_citing | pct_of_inspections\n"
+    + "\n".join(f"{c} | official wording {c} | True | {n} | {p}" for c, n, p in [
+        ("10F", 4319, 50.3), ("08A", 2584, 30.1), ("10B", 2081, 24.2), ("02B", 1776, 20.7),
+        ("02G", 1760, 20.5), ("04L", 1441, 16.8), ("06D", 1364, 15.9), ("06C", 1313, 15.3),
+        ("04N", 1021, 11.9), ("04A", 873, 10.2)]),
+}  # fmt: skip
+
+
+def test_listing_5_of_10_rows_with_short_names_passes_the_number_check():
+    answer = (
+        "The most cited violation in the Bronx is **10F, dirty or unsuitable non-food "
+        "surfaces**: 4,319 inspections (50.3%) [1]. The next four (10 codes in the table):\n"
+        "- 08A, conditions that attract pests: 2,584 (30.1%)\n"
+        "- 10B, plumbing and drainage problems: 2,081 (24.2%)\n"
+        "- 02B, hot food not kept hot enough (critical): 1,776 (20.7%)\n"
+        "- 02G, cold food not kept cold enough (critical): 1,760 (20.5%)"
+    )
+    assert NumberVerifier().check("q", answer, "high", [TOP10]).passed
+
+
+def test_claim_check_accepts_short_names_and_partial_lists():
+    assert "short" in verifier.SYSTEM and "only some of a table's rows" in verifier.SYSTEM
+
+
+def test_list_counts_are_not_facts_to_check():
+    # The Bronx run of 2026-12-31: "The top 5 by inspections..." failed on "5" and was rewritten.
+    answer = (
+        "The top 5 by inspections citing the code (10 codes in the table) [1]:\n"
+        "- 10F, dirty or unsuitable non-food surfaces: 4,319 inspections (50.3%)\n"
+        "The next 4 most cited follow."
+    )
+    assert unsourced_numbers(answer, [TOP10]) == []
+
+
+def test_counts_with_or_without_thousands_commas_both_pass():
+    assert unsourced_numbers("4,319 inspections (50.3%) [1]", [TOP10]) == []
+    assert unsourced_numbers("4319 inspections (50.3%) [1]", [TOP10]) == []
+
+
+def test_a_made_up_number_still_fails():
+    assert unsourced_numbers("the top 5: 10F in 4,320 inspections [1]", [TOP10]) == ["4320"]

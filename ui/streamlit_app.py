@@ -5,6 +5,9 @@ Run the API first (make api), then:  make ui
 
 The page only talks to the API over HTTP (POST /ask). Set API_URL in .env or the
 environment to point it somewhere other than http://localhost:8000.
+
+The sidebar picks what answers: the agent (rules and NYC inspection data, checks its own
+answer) or plain RAG (rules only). It starts on ANSWER_MODE from .env, as the API does.
 """
 
 from __future__ import annotations
@@ -19,10 +22,22 @@ import httpx
 import streamlit as st
 from cities import COVERED, DEFAULT, by_name, uncovered_city
 from dotenv import load_dotenv
+from notes import trust_note
 
 load_dotenv()
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
-TIMEOUT_S = 120
+# The agent can plan, search, query, answer, check and rewrite: up to about 2.5 minutes
+# (agent/limits.py DEADLINE_S, plus the call in flight). Plain RAG takes 10 to 30 seconds.
+TIMEOUT_S = {"agent": 240, "rag": 120}
+MODES = {"agent": "Agent: rules and NYC inspection data", "rag": "Plain RAG: rules only"}
+DEFAULT_MODE = os.getenv("ANSWER_MODE", "agent") if os.getenv("ANSWER_MODE") in MODES else "agent"
+# "How the agent answered" (plan, check, tokens, cost) is for building and debugging, not
+# for restaurant owners; the same details are on the Langfuse trace.
+SHOW_AGENT_DETAILS = os.getenv("SHOW_AGENT_DETAILS", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 
 @dataclass
@@ -87,6 +102,8 @@ class UIAnswer:
     trace_url: str | None
     citations: list[UICitation] = field(default_factory=list)
     chunks: list[UIChunk] = field(default_factory=list)
+    mode: str | None = None  # "agent" or "rag": which one answered
+    agent: dict | None = None  # what the agent did (app/schemas.py AgentInfo)
 
 
 def _parse_citation(c: dict) -> UICitation:
@@ -130,14 +147,16 @@ def parse_ask_response(data: dict) -> UIAnswer:
         trace_url=data.get("trace_url"),
         citations=citations,
         chunks=chunks,
+        mode=data.get("mode"),
+        agent=data.get("agent"),
     )
 
 
-def ask(question: str, jurisdiction: str | None) -> UIAnswer:
+def ask(question: str, jurisdiction: str | None, mode: str) -> UIAnswer:
     resp = httpx.post(
         f"{API_URL}/ask",
-        json={"question": question, "jurisdiction": jurisdiction},
-        timeout=TIMEOUT_S,
+        json={"question": question, "jurisdiction": jurisdiction, "mode": mode},
+        timeout=TIMEOUT_S[mode],
     )
     if resp.status_code != 200:
         try:
@@ -219,6 +238,9 @@ def show_result(result: UIAnswer) -> None:
         badge = CONFIDENCE_BADGE.get(result.confidence or "", "")
         st.markdown(f"#### Answer &nbsp; {badge}")
         st.markdown(render_answer(result), unsafe_allow_html=True)
+        note = trust_note(result.agent, result.confidence)
+        if note:  # only when the agent's answer is less certain than it looks
+            st.warning(note, icon=":material/warning:")
         st.caption(
             ":material/info: General information, not legal advice. Confirm with the "
             "relevant agency before acting on this."
@@ -262,11 +284,39 @@ def show_result(result: UIAnswer) -> None:
                     st.markdown(f"**[{c.id}] {citation_label(c)}**")
                     st.text(c.snippet)
 
+    if result.agent and SHOW_AGENT_DETAILS:
+        show_agent(result.agent)
+
     meta = [f"model: {result.model}"] if result.model else []
     if result.trace_url:
         meta.append(f"[Langfuse trace]({result.trace_url})")
     if meta:
         st.caption(" · ".join(meta))
+
+
+def show_agent(info: dict) -> None:
+    """A quiet summary of what the agent did: its steps, the check, anything skipped."""
+
+    def plain(text: str) -> str:  # no brackets: ":orange[...]" must not end early
+        return text.replace("[", "(").replace("]", ")")
+
+    lines = [f"{n}. {plain(s)}" for n, s in enumerate(info.get("steps") or [], 1)]
+    if info.get("checked"):
+        result = "passed" if info.get("passed") else "still found problems"
+        if info.get("rewrites"):
+            lines.append(
+                f"The first answer failed the check and was rewritten; the new one {result}"
+            )
+        else:
+            lines.append(f"Answer checked against its sources: {result}")
+    elif info.get("passed") is not None:
+        lines.append("Numbers checked against the sources (the full check did not run)")
+    lines += [f":orange[{plain(x)}]" for x in info.get("skipped") or []]
+    lines += [f":red[{plain(x)}]" for x in info.get("errors") or []]
+    cost = info.get("cost_usd")
+    lines.append(f"{info.get('tokens', 0):,} tokens" + (f", about ${cost:.3f}" if cost else ""))
+    text = "**How the agent answered**  \n" + "  \n".join(lines)
+    st.caption(text.replace("$", "\\$"))  # a $ would start LaTeX
 
 
 # ---------------------------------------------------------------- page
@@ -304,11 +354,26 @@ st.html(
     "[data-testid='stMarkdownContainer'] li::marker { color: currentColor; }"
     "</style>"
 )
-st.caption("Cited answers from NYC, New York State and federal food rules.")
-
 with st.sidebar:
+    mode = st.radio(
+        "Answer with",
+        list(MODES),
+        index=list(MODES).index(DEFAULT_MODE),
+        format_func=MODES.get,
+        help="The agent also answers questions about NYC inspection results and checks its "
+        "answer, but takes longer and costs more (about 1 to 8 cents a question, against "
+        "about 4 for plain RAG).",
+    )
     show_chunks = st.checkbox("Show retrieved chunks", value=False)
     st.caption(f"API: {API_URL}")
+
+if mode == "agent":
+    st.caption(
+        "Cited answers from NYC, New York State and federal food rules, and NYC restaurant "
+        "inspection results."
+    )
+else:
+    st.caption("Cited answers from NYC, New York State and federal food rules.")
 
 # One search covers the picked city's own rules plus its state's and federal rules.
 city = by_name(
@@ -349,11 +414,22 @@ if submitted:
         )
     else:
         st.session_state["city"] = city.name
-        with status.container(), st.spinner(f"Searching {city.name} rules..."):
+        wait = (
+            f"Planning, then checking {city.name} rules and inspection data. "
+            "This can take up to a minute..."
+            if mode == "agent"
+            else f"Searching {city.name} rules..."
+        )
+        with status.container(), st.spinner(wait):
             try:
-                st.session_state["result"] = ask(question.strip(), city.jurisdiction)
+                st.session_state["result"] = ask(question.strip(), city.jurisdiction, mode)
             except httpx.ConnectError:
                 st.error(f"Can't reach the API at {API_URL}. Is it running? Try: make api")
+            except httpx.TimeoutException:
+                st.error(
+                    f"No answer after {TIMEOUT_S[mode]} seconds. The API may still be working "
+                    "on it; try again, or switch to plain RAG in the sidebar."
+                )
             except (httpx.HTTPError, RuntimeError) as exc:
                 st.error(str(exc))
 

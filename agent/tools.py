@@ -43,7 +43,7 @@ def is_long_commentary(hit: dict) -> bool:
 def search_rules(
     query: str,
     retriever: str = FREE_RETRIEVER,
-    jurisdiction: str = "us-ny-nyc",
+    jurisdiction: str | None = "us-ny-nyc",  # None: every layer
     drop_long_commentary: bool = True,
 ) -> list[dict]:
     """Rule sections for `query` from city, state and federal layers, via the app's

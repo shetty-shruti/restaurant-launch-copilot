@@ -31,12 +31,19 @@ logger = logging.getLogger(__name__)
 CITATION = re.compile(r"\[\d+\]")
 CODE = re.compile(r"\b\d{2}[A-Z]\b|\b\d{2}-\d{2}\b")  # violation codes such as 02G, 20-06
 NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+# How many things a list shows, not a fact from a source: "the top 5", "the next 4",
+# "5 most cited codes". Without this, "top 5" failed the check and cost a rewrite.
+LIST_COUNT = re.compile(
+    r"\b(?:top|first|next|last|other)\s+\d{1,2}\b"
+    r"|\b\d{1,2}\s+(?:most|least|highest|lowest|codes?|violations?|rows?|boroughs?)\b",
+    re.IGNORECASE,
+)
 
 
 def numbers(text: str, codes: set[str] | None = None) -> set[str]:
     """The numbers in `text`, without citation markers and without the violation codes in
     `codes` (so "02G" is not read as the number 02, while "45F" still counts as 45)."""
-    text = CITATION.sub(" ", text)
+    text = LIST_COUNT.sub(" ", CITATION.sub(" ", text))
     drop = codes or set()
     text = CODE.sub(lambda m: " " if m.group(0) in drop else m.group(0), text)
     return {n.replace(",", "").rstrip(".") for n in NUMBER.findall(text.replace("-", " "))}
@@ -123,7 +130,9 @@ sources do not cover. For each claim, read the sources the answer cites for it a
 adds no new rule, number or limit. It needs no citation.
 - wrong_source: a source shown says it, but not one the answer cites for it.
 - not_supported: no source shown says it, or a source says something different.
-Data tables (labelled "NYC inspection data") count as sources like any rule section.
+Data tables (labelled "NYC inspection data") count as sources like any rule section. A short \
+plain name for a violation code is supported when it keeps the code's meaning, and listing \
+only some of a table's rows is not a problem.
 
 If the answer says the sources only partly cover the question, or do not cover it, read \
 every source and fill "missed" with what they say that answers the question and that the \

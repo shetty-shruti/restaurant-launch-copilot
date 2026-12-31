@@ -63,3 +63,21 @@ def test_data_table_without_a_database_still_comes(monkeypatch):
     monkeypatch.setattr("agent.inspections.violation_codes", down)
     content = data_content(DATA)
     assert "means" not in content and "4561 | 22104 | 20.6" in content
+
+
+def test_writer_asks_for_short_lists_with_plain_names(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent import limits
+
+    seen = []
+
+    def fake_call(kind, system, user, schema, model, effort=None):
+        seen.append(system)
+        parsed = SimpleNamespace(answer="a [1]", citation_ids=[1], confidence="high")
+        reply = SimpleNamespace(parsed=parsed, input_tokens=5, output_tokens=1)
+        return limits.Call(reply, model, backed_up=False)
+
+    monkeypatch.setattr(limits, "call_model", fake_call)
+    ModelWriter(model="m").write("Most common violations in the Bronx?", [DATA])
+    assert "top 5 rows" in seen[0] and "short plain name" in seen[0]

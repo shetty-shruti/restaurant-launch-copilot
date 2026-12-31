@@ -13,6 +13,7 @@ from typing import Annotated, TypedDict
 
 class AgentState(TypedDict, total=False):
     question: str
+    jurisdiction: str | None  # the city picked on the screen; None searches every layer
     plan: list[dict]  # the planner's steps: {"kind": "rules", "search": ...} or a data template
     out_of_scope: bool  # the planner said neither the rules nor the data can answer
     plan_info: dict  # reason, dropped steps, fallback, tokens: for the report and tracing

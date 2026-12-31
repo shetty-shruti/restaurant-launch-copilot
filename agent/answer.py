@@ -29,7 +29,17 @@ For those:
   and the period from the table's label. Do not work out new numbers from them.
 - One inspection is one visit; a share of inspections is the cited inspections divided by all
   inspections in that borough and period.
-- Cite a table by its number, like any other source.
+- Cite a table by its number, like any other source. When a list comes from one table, cite
+  it once after the list's opening sentence, not on every line.
+- The reader never sees the table, so never write "the table" or its column names. Say what a
+  number counts in plain words: "cited in 4,319 inspections, 50.3% of all Bronx inspections".
+- Keep lists short: the top 5 rows, or as many as the question asks for. Say once what the
+  counts mean and the period, in one opening sentence, then the list. Do not name the first
+  row in that sentence and again in the list. Write counts with thousands commas (4,319).
+- Name a violation by its code and a short plain name of a few words that keeps its meaning,
+  not the official wording: "10F, dirty or unsuitable non-food surfaces", "08A, conditions
+  that attract pests", "02G, cold food not kept cold enough". Keep "(critical)" where the
+  table marks it, and the exact count and percentage.
 - When the question asks for a rule and for numbers, answer both. If the sources hold only one
   part, answer that part, say in one sentence which part these sources do not cover, and set
   confidence to "partial"."""
