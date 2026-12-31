@@ -1,0 +1,43 @@
+"""The answer step's sources and its fallback: no model call."""
+
+from datetime import date
+
+from agent.answer import ModelWriter, data_label, sources_for
+
+DATA = {
+    "tool": "get_inspection_stats",
+    "step": {"kind": "data", "template": "violation_by_borough", "violation_code": "02G",
+             "since": None},
+    "rows": [{"borough": "Queens", "inspections_citing": 4561, "inspections_total": 22104,
+              "pct_of_inspections": 20.6}],
+    "first_date": date(2007, 8, 10), "bulk_from": date(2022, 7, 19),
+    "last_date": date(2026, 11, 19),
+}  # fmt: skip
+HIT = {"source": "NYC Health Code", "section": "81.09", "heading": "h",
+       "jurisdiction": "us-ny-nyc", "content": "41F", "url": "u"}  # fmt: skip
+RULES = {"tool": "search_rules", "step": {}, "query": "q", "hits": [HIT, HIT]}
+
+
+def test_data_label_names_filter_and_period():
+    assert data_label(DATA) == (
+        "NYC inspection data: violation_by_borough, code 02G, all boroughs, "
+        "inspections from 2022-07-19 to 2026-11-19"
+    )
+
+
+def test_sources_number_rules_and_data_together_without_duplicates():
+    sources = sources_for([DATA, RULES, RULES])
+    assert [s["kind"] for s in sources] == ["data", "rules"]
+    assert "4561 | 22104 | 20.6" in sources[0]["content"]
+
+
+def test_writer_failure_keeps_the_sources(monkeypatch):
+    import rag.llm
+
+    class Broken:
+        def complete_json(self, *a, **k):
+            raise RuntimeError("API down")
+
+    monkeypatch.setattr(rag.llm, "get_llm_client", lambda: Broken())
+    result = ModelWriter(model="x").write("q", [DATA, RULES])
+    assert "API down" in result.error and "[1] NYC inspection data" in result.answer
