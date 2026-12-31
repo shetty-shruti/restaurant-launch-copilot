@@ -81,8 +81,12 @@ def fallback(question: str, error: str) -> PlanResult:
 
 def check_plan(plan: Plan, question: str) -> PlanResult:
     """Keep only valid steps. The model's values never reach SQL without passing this."""
-    codes = violation_codes()
     steps, errors = [], []
+    try:
+        codes: dict[str, str] | None = violation_codes()
+    except Exception as exc:  # noqa: BLE001  no database: codes can't be checked
+        codes = None
+        errors.append(f"could not load violation codes: {exc}")
     for step in plan.steps[:MAX_STEPS]:
         if step.kind == "rules":
             if not (step.search and step.search.strip()):
@@ -104,9 +108,12 @@ def check_plan(plan: Plan, question: str) -> PlanResult:
         except ValueError as exc:
             errors.append(str(exc))
             continue
-        if step.template == "violation_by_borough" and checked["violation_code"] not in codes:
-            errors.append(f"unknown violation code {checked['violation_code']!r}")
-            continue
+        if step.template == "violation_by_borough":
+            if codes is None:
+                continue  # a code we can't check never reaches SQL
+            if checked["violation_code"] not in codes:
+                errors.append(f"unknown violation code {checked['violation_code']!r}")
+                continue
         if step.template != "violation_by_borough":
             checked["violation_code"] = None  # only that template uses a code
         if step.template not in ("top_violations",):

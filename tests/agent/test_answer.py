@@ -2,7 +2,16 @@
 
 from datetime import date
 
-from agent.answer import ModelWriter, data_label, sources_for
+import pytest
+
+from agent.answer import ModelWriter, data_content, data_label, sources_for
+
+
+@pytest.fixture(autouse=True)
+def fake_codes(monkeypatch):
+    # No database here (CI has none): the code's meaning comes from this fake list.
+    monkeypatch.setattr("agent.inspections.violation_codes", lambda: {"02G": "Cold TCS food"})
+
 
 DATA = {
     "tool": "get_inspection_stats",
@@ -41,3 +50,16 @@ def test_writer_failure_keeps_the_sources(monkeypatch):
     monkeypatch.setattr(rag.llm, "get_llm_client", lambda: Broken())
     result = ModelWriter(model="x").write("q", [DATA, RULES])
     assert "API down" in result.error and "[1] NYC inspection data" in result.answer
+
+
+def test_data_table_says_what_the_code_means():
+    assert "Code 02G means: Cold TCS food" in data_content(DATA)
+
+
+def test_data_table_without_a_database_still_comes(monkeypatch):
+    def down():
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("agent.inspections.violation_codes", down)
+    content = data_content(DATA)
+    assert "means" not in content and "4561 | 22104 | 20.6" in content

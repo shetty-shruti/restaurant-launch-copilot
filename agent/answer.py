@@ -78,7 +78,13 @@ def data_content(result: dict) -> str:
     if code:  # without this the model can't tell that 02G is the cold food code, and says so
         from agent.inspections import violation_codes
 
-        lines.append(f"Code {code} means: {violation_codes().get(code, 'unknown')}")
+        try:
+            meaning = violation_codes().get(code)
+        except Exception as exc:  # noqa: BLE001  database gone since the query: carry on
+            logger.warning("could not look up what code %s means: %s", code, exc)
+            meaning = None
+        if meaning:
+            lines.append(f"Code {code} means: {meaning}")
     lines.append(" | ".join(cols))
     lines += [" | ".join(str(r[c]) for c in cols) for r in rows]
     return "\n".join(lines)

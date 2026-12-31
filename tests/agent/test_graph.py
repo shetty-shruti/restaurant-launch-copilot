@@ -28,7 +28,9 @@ def fake_tools(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def fake_codes(monkeypatch):
-    monkeypatch.setattr(planner, "violation_codes", lambda: {"02G": "cold food", "04L": "mice"})
+    codes = {"02G": "cold food", "04L": "mice"}
+    monkeypatch.setattr(planner, "violation_codes", lambda: codes)
+    monkeypatch.setattr("agent.inspections.violation_codes", lambda: codes)  # the answer step
 
 
 class FixedPlanner:
@@ -166,3 +168,21 @@ def test_second_failure_ends_without_another_rewrite(fake_tools):
     assert state["answer"] == "Still 45F [1]."
     assert [v["passed"] for v in state["verdicts"]] == [False, False]
     assert state["rewrites"] == 1
+
+
+def test_plan_without_a_database_drops_only_code_steps(monkeypatch):
+    def down():
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(planner, "violation_codes", down)
+    plan = Plan(
+        steps=[
+            Step(kind="data", template="violation_by_borough", violation_code="02G"),
+            Step(kind="data", template="top_violations", borough="Queens"),
+        ],
+        out_of_scope=False,
+        reason="r",
+    )
+    result = check_plan(plan, "q")
+    assert [s["template"] for s in result.steps] == ["top_violations"]
+    assert "could not load violation codes" in result.errors[0]
