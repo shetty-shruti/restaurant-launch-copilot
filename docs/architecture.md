@@ -67,10 +67,17 @@ controller: it receives the request, validates the JSON against `AskRequest` in
 becomes HTTP 502). The RAG work is plain Python in `rag/`, which is why the eval can test
 retrieval directly without going through the API.
 
-1. **Retrieve.** The question is embedded with bge's query prefix, and one SQL query
-   returns the 5 closest chunks by cosine distance (`<=>`, HNSW index with
-   `hnsw.ef_search = 200`). The jurisdiction filter is layered: a `us-ny-nyc` question
-   (the default) searches `us-ny-nyc`, `us-ny` and `federal`.
+1. **Retrieve** (`rag/retrieval.py answer_search`, default `RETRIEVER=vector-section`).
+   The question is embedded with bge's query prefix, and one SQL query returns the 5
+   closest chunks by cosine distance (`<=>`, HNSW index with `hnsw.ef_search = 200`). The
+   jurisdiction filter is layered: a `us-ny-nyc` question (the default) searches
+   `us-ny-nyc`, `us-ny` and `federal`. Then, in order:
+   - a chunk from FDA Food Code annex commentary ("Annex 3 3-201.11") is swapped for the
+     rule it discusses (3-201.11), when that section exists (`rules_not_commentary`);
+   - each chunk is expanded to its whole section (up to 3,000 tokens a section, 9,000 in all);
+   - a second search with the city named adds the best section not found yet (city section);
+   - up to 2 sections that the sent text refers to ("Table 208.2", "§81.09",
+     "¶ 3-501.17(A)") are added (`with_references`).
 2. **Augment (build the prompt).** The chunks are numbered [1] to [5] inside `<sources>`
    tags, above the question. The system prompt says to use only those sources, cite them
    by number, bold the direct answer, say which rule is stricter when city and federal
@@ -120,7 +127,9 @@ Parsing (`ingest/parse.py`, output in `data/processed/`):
   violation code.
 - Table header rows are not repeated on later pages, so a row like
   "15-01 | ... | $1,000 | $2,000" loses which column is which once it is chunked alone.
-- The NY wage order summary has no section numbers: it is one section, page by page.
+- The NY wage order summary has no section numbers: it is one section, page by page. The
+  full order (`12 NYCRR 146`, added Dec 29) is split by its § headings into 42 sections;
+  its rate sections list every year since 2016, so old rates sit next to the current ones.
 
 Chunking and embedding (`rag/chunking.py`, `ingest/index.py`, check with `scripts/check_index.py`):
 
@@ -133,7 +142,8 @@ Chunking and embedding (`rag/chunking.py`, `ingest/index.py`, check with `script
 - The Food Code's table of contents is indexed as unsectioned text and can show up in
   search results.
 - Known retrieval miss: "accessible tables" does not find ADA 226.1, which says "dining
-  surfaces". Query rewriting or hybrid search (weeks 2 to 3) should fix this.
+  surfaces". Hybrid search, a small-model question rewrite and bge-base did not fix it
+  (eval/RESULTS.md).
 
 Retrieve and answer (`rag/retrieval.py`, `rag/chain.py`, `POST /ask`):
 

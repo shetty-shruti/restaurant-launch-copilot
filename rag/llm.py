@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from pydantic import BaseModel
 
@@ -25,7 +25,13 @@ class LLMClient(Protocol):
     def complete(self, system: str, user: str, *, model: str | None = None) -> str: ...
 
     def complete_json(
-        self, system: str, user: str, schema: type[T], *, model: str | None = None
+        self,
+        system: str,
+        user: str,
+        schema: type[T],
+        *,
+        model: str | None = None,
+        effort: Literal["low", "medium", "high"] | None = None,
     ) -> StructuredReply[T]: ...
 
 
@@ -50,7 +56,13 @@ class AnthropicClient:
         return "".join(block.text for block in response.content if block.type == "text")
 
     def complete_json(
-        self, system: str, user: str, schema: type[T], *, model: str | None = None
+        self,
+        system: str,
+        user: str,
+        schema: type[T],
+        *,
+        model: str | None = None,
+        effort: Literal["low", "medium", "high"] | None = None,
     ) -> StructuredReply[T]:
         """Ask for a reply that matches `schema` (structured outputs).
 
@@ -59,7 +71,10 @@ class AnthropicClient:
 
         `fallbacks="default"`: if the model declines for a safety reason, the API re-runs
         the request on a fallback model inside the same call (server-side fallback beta).
+        `effort` (low, medium, high) sets how much the model thinks; None is the default.
         """
+        from anthropic import omit
+
         response = self._client.beta.messages.parse(
             model=model or self._default_model,
             max_tokens=self._max_tokens,
@@ -68,6 +83,7 @@ class AnthropicClient:
             output_format=schema,
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
+            output_config={"effort": effort} if effort else omit,
         )
         if response.stop_reason == "refusal" or response.parsed_output is None:
             raise RuntimeError(f"The model returned no answer (stop_reason={response.stop_reason})")

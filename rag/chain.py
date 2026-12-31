@@ -5,9 +5,10 @@
 The chain, step by step:
 
 1. Retrieve: search finds the 5 best chunks for the question, from the city, its state
-   and federal layers (rag/retrieval.py). Vector search by default; RETRIEVER=hybrid in
-   .env adds keyword search.
-2. Build the prompt: number the chunks [1]..[5] inside <sources> tags. The model may only
+   and federal layers (rag/retrieval.py), plus the best new section from a second search
+   with the city named, so a stricter city or state rule is not missed (answer_search).
+   Vector search by default; RETRIEVER=hybrid in .env adds keyword search.
+2. Build the prompt: number the chunks [1]..[6] inside <sources> tags. The model may only
    use those, and must cite them by number. The delimiters also mark the chunks as data,
    so text inside a document cannot act as instructions (prompt-injection defence).
 3. Generate: claude-sonnet-5-5 (LLM_MODEL_LARGE) answers through structured outputs, so
@@ -32,7 +33,7 @@ from app.schemas import AskRequest, AskResponse, Citation, RetrievedChunk
 from rag import tracing
 from rag.llm import get_llm_client
 from rag.prompts import ANSWER_USER, SOURCE_BLOCK, answer_system
-from rag.retrieval import SearchHit, search
+from rag.retrieval import SearchHit, answer_search
 
 TOP_K = 5
 
@@ -97,8 +98,12 @@ def answer(req: AskRequest, retriever: str | None = None) -> AskResponse:
     retriever = retriever or settings.retriever
     with tracing.observe("ask", input=req.model_dump()) as root:
         # 1. Retrieve
+        # The top 5 for the question as typed, plus one section found with the city named
+        # (rag/retrieval.py answer_search).
         with tracing.observe(f"{retriever}-search", as_type="retriever", input=req.question) as obs:
-            hits = search(req.question, k=TOP_K, jurisdiction=req.jurisdiction, retriever=retriever)
+            hits = answer_search(
+                req.question, k=TOP_K, jurisdiction=req.jurisdiction, retriever=retriever
+            )
             obs.update(
                 output=[
                     {"n": n, "source": h.source, "section": h.section, "distance": h.distance}

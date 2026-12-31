@@ -15,9 +15,11 @@ class Settings(BaseSettings):
 
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384
-    # Which search /ask uses (rag/retrieval.py RETRIEVERS). Default since 2026-12-29:
-    # "vector-section" (vector search, then whole sections). "vector" is the old baseline.
-    retriever: str = "vector-section"
+    # Which search /ask uses. Default since 2026-12-30: "several-section" (the small model
+    # writes 3-4 searches, rag/retrieval.py several_search; falls back to "vector-section"
+    # if that call fails). "vector-section" (one vector search, then whole sections) was the
+    # default from 2026-12-29; any name in rag/retrieval.py RETRIEVERS also works.
+    retriever: str = "several-section"
     # Answer prompt version: "v2" (default since 2026-12-29, adds a focus rule) or "v1".
     answer_prompt: str = "v2"
 

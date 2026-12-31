@@ -216,15 +216,88 @@ def strip_furniture(pages: list[list[str]], edge: int = 3) -> list[list[str]]:
     return cleaned
 
 
-def _page_part(lines: list[str], pattern: re.Pattern[str] | None) -> str | None:
+def _page_part(
+    lines: list[str], pattern: re.Pattern[str] | None, repeated: set[str] | None = None
+) -> str | None:
     """The part named in the page's running header, e.g. 'Annex 3' (checked before the
-    header is stripped as furniture)."""
+    header is stripped as furniture). The first group that matched is the part's name.
+
+    With `repeated`, only a line that repeats on other pages counts: a running header
+    does, a table-of-contents line ('Annex 3. Public Health ... 265') does not.
+    """
     if pattern is None:
         return None
     for line in lines[:5]:
+        if repeated is not None and _furniture_key(line) not in repeated:
+            continue
         if m := pattern.match(line):
-            return m.group(1)
+            return next((g for g in m.groups() if g), m.group(0))
     return None
+
+
+def page_parts(raw: list[list[str]], pattern: re.Pattern[str] | None) -> list[str | None]:
+    """The part of every page. A page whose header names no part (a blank "This page is
+    intentionally left blank." page has no header) belongs to the part before it."""
+    counts: Counter[str] = Counter()
+    for lines in raw:
+        counts.update({_furniture_key(line) for line in lines[:5]})
+    repeated = {key for key, n in counts.items() if n >= 2}
+    parts: list[str | None] = []
+    for lines in raw:
+        part = _page_part(lines, pattern, repeated)
+        parts.append(part if part is not None or not parts else parts[-1])
+    return parts
+
+
+def part_titles(
+    raw: list[list[str]], parts: list[str | None], pattern: re.Pattern[str]
+) -> dict[str, str]:
+    """A title for each part, from its running header.
+
+    'Annex 4. Management of Food Safety Practices - Achieving' wraps onto a second header
+    line on every page of the part ('Active Managerial Control of ...'); a line right after
+    the header line that repeats on at least half of the part's pages is that wrap.
+    """
+    first: dict[str, Counter[str]] = {}
+    after: dict[str, Counter[str]] = {}
+    pages: Counter[str] = Counter()
+    for lines, part in zip(raw, parts, strict=True):
+        if part is None:
+            continue
+        for i, line in enumerate(lines[:5]):
+            if pattern.match(line):
+                pages[part] += 1
+                first.setdefault(part, Counter())[line] += 1
+                if i + 1 < len(lines):
+                    after.setdefault(part, Counter())[lines[i + 1]] += 1
+                break
+    titles = {}
+    for part, counts in first.items():
+        title = counts.most_common(1)[0][0]
+        if part in after:
+            line, n = after[part].most_common(1)[0]
+            if n * 2 >= pages[part] and not re.search(r"\d", line):
+                title = f"{title} {line}"
+        # 'Annex 4. Management of ...' -> 'Management of ...'; 'Index' stays 'Index'
+        rest = title[len(part) :].lstrip(" .:-") if title.startswith(part) else title
+        titles[part] = rest or part
+    return titles
+
+
+def bold_lines(page: pymupdf.Page) -> set[str]:
+    """The page's lines that are set in bold, whitespace collapsed (to match page_lines).
+
+    Some parts number their headings the same way as their lists: in the Food Code's
+    Guide 3-B, '36. Thermometers provided and accurate.' is a heading (bold) and
+    '1. Certification by an ACCREDITED PROGRAM ...' just below item 1 is a list item.
+    """
+    out = set()
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            spans = [s for s in line["spans"] if s["text"].strip()]
+            if spans and all("Bold" in s["font"] or s["flags"] & 16 for s in spans):
+                out.add(" ".join("".join(s["text"] for s in spans).split()))
+    return out
 
 
 def _heading(rest: str) -> str:
@@ -240,19 +313,78 @@ def _heading(rest: str) -> str:
     return heading
 
 
+@dataclass
+class PartRule:
+    """How headings are found inside one part of a document (the `parts:` option).
+
+    pattern: replaces the document's section regex in this part; None means the part has
+        no headings of its own and is kept as one section named after the part.
+    bold: only bold lines can be headings (see bold_lines).
+    skip: leave the part out (e.g. the back-of-book index: page numbers, not rules).
+    """
+
+    pattern: re.Pattern[str] | None
+    bold: bool = False
+    skip: bool = False
+
+
+def _number(m: re.Match[str], current: Section, part: str | None) -> str | None:
+    """The section id a heading match gives.
+
+    A match on the named group `item` is a numbered item of the heading before it in the
+    same part: '36. Thermometers ...' after 'Guide 3-B ...' is 'Annex 7 Guide 3-B item 36'.
+    """
+    groups = m.groupdict()
+    if groups.get("item"):
+        parent = current.section if current.section and current.section != part else part
+        if parent and " item " in parent:
+            parent = parent.rsplit(" item ", 1)[0]
+        return f"{parent} item {groups['item']}" if parent else f"item {groups['item']}"
+    number = next((g for g in m.groups() if g), None)
+    if number is None:
+        return None
+    return f"{part} {number}" if part else number
+
+
 def split_sections(
-    pages: list[list[str]], parts: list[str | None], pattern: re.Pattern[str]
+    pages: list[list[str]],
+    parts: list[str | None],
+    pattern: re.Pattern[str],
+    rules: dict[str, PartRule] | None = None,
+    titles: dict[str, str] | None = None,
+    bold: list[set[str]] | None = None,
 ) -> list[Section]:
-    """Walk the lines in order and start a new Section at every heading the regex finds."""
+    """Walk the lines in order and start a new Section at every heading the regex finds.
+
+    A new part (the running header changes from 'Annex 3' to 'Annex 4') always starts a
+    new section named after the part, even before its first heading. Without that, a part
+    with no numbered headings (Annex 4 to 6, the index) is filed under the last heading of
+    the part before it, and its text is cited as e.g. 'Annex 3 8-501.20, pp. 559-682'.
+    """
+    rules = rules or {}
+    titles = titles or {}
     flat = [(page_no, line) for page_no, lines in enumerate(pages, start=1) for line in lines]
     current = Section(section=None, heading=None)
     sections = [current]
+    part_now = parts[0] if parts else None
     i = 0
     while i < len(flat):
         page_no, line = flat[i]
         i += 1
-        m = pattern.match(line)
-        number = next((g for g in m.groups() if g), None) if m else None
+        part = parts[page_no - 1]
+        rule = rules.get(part) if part else None
+        if part != part_now:
+            part_now = part
+            current = Section(section=part, heading=titles.get(part, part) if part else None)
+            sections.append(current)
+        if rule and rule.skip:
+            continue
+        regex = rule.pattern if rule else pattern
+        bold_only = bool(rule and rule.bold and bold is not None)
+        m = regex.match(line) if regex else None
+        if m and bold_only and line not in bold[page_no - 1]:  # type: ignore[index]
+            m = None
+        number = _number(m, current, part) if m else None
         rest = line[m.end() :].lstrip(" :.-").rstrip() if m else ""
         # A real heading's title starts with a capital (or is on the next line).
         # "201 and over" in a table, or a cross-reference that wraps to the start of a
@@ -260,8 +392,7 @@ def split_sections(
         if number is None or (rest and not rest[0].isupper()):
             current.add(page_no, line)
             continue
-        part = parts[page_no - 1]
-        section_id = f"{part} {number}" if part else number
+        section_id = number
         if section_id == current.section:  # e.g. "§81.10 Table 1." inside §81.10
             current.add(page_no, line)
             continue
@@ -273,10 +404,14 @@ def split_sections(
         # Stop at the next heading or at a subdivision such as "(a) Sidewalk Cafes."
         while not heading.endswith(".") and i < len(flat):
             next_page, next_line = flat[i]
-            if pattern.match(next_line) or next_line.startswith("(") or " | " in next_line:
+            if parts[next_page - 1] != part:
+                break
+            if regex.match(next_line) or next_line.startswith("(") or " | " in next_line:  # type: ignore[union-attr]
                 break
             if heading and len(next_line) >= 60:
                 break
+            if bold_only and next_line not in bold[next_page - 1]:  # type: ignore[index]
+                break  # a bold heading wraps onto bold lines only
             heading = current.heading = _heading(f"{heading} {next_line}".strip())
             current.add(next_page, next_line)
             i += 1
@@ -307,9 +442,19 @@ def _body_chars(s: Section) -> int:
 def parse_pdf(path: Path, options: dict[str, Any]) -> list[Section]:
     tables = bool(options.get("tables"))
     part_re = re.compile(options["part"]) if options.get("part") else None
+    rules = {
+        name: PartRule(
+            pattern=re.compile(rule["section"]) if rule.get("section") else None,
+            bold=bool(rule.get("bold")),
+            skip=bool(rule.get("skip")),
+        )
+        for name, rule in (options.get("parts") or {}).items()
+    }
     with pymupdf.open(path) as doc:
         raw = [page_lines(page, tables) for page in doc]
-    parts = [_page_part(lines, part_re) for lines in raw]
+        bold = [bold_lines(page) for page in doc] if any(r.bold for r in rules.values()) else None
+    parts = page_parts(raw, part_re)
+    titles = part_titles(raw, parts, part_re) if part_re else {}
     pages = strip_furniture(raw)
     if not options.get("section"):  # no headings to find: one section, page by page
         whole = Section(section=None, heading=None)
@@ -317,7 +462,7 @@ def parse_pdf(path: Path, options: dict[str, Any]) -> list[Section]:
             for line in lines:
                 whole.add(page_no, line)
         return [whole]
-    sections = split_sections(pages, parts, re.compile(options["section"]))
+    sections = split_sections(pages, parts, re.compile(options["section"]), rules, titles, bold)
     return drop_table_of_contents(sections)
 
 

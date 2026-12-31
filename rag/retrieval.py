@@ -17,6 +17,7 @@ rules, because all three apply. "us-ny-nyc" therefore searches us-ny-nyc + us-ny
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -26,7 +27,10 @@ from typing import Any
 import numpy as np
 
 from app.db import connect
+from rag import tracing
 from rag.embeddings import embed_query
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -60,6 +64,33 @@ def jurisdictions_for(jurisdiction: str | None) -> list[str] | None:
     if "federal" not in layers:
         layers.append("federal")
     return layers
+
+
+# The name of each city the app covers, and the words in a question that already name it.
+# Keep in step with ui/cities.py (the picker), which cannot import this package.
+CITY_NAMES = {"us-ny-nyc": "New York City"}
+CITY_ALIASES = {
+    "us-ny-nyc": (
+        "new york city", "new york", "nyc", "manhattan", "brooklyn", "queens", "bronx",
+        "staten island",
+    ),
+}  # fmt: skip
+
+
+def search_text(question: str, jurisdiction: str | None) -> str:
+    """The question with its city added, when the question does not name it.
+
+    Used by answer_search for its one extra source (see there). The answer prompt still gets
+    the question exactly as typed.
+    """
+    name = CITY_NAMES.get(jurisdiction or "")
+    if name is None:
+        return question
+    lowered = question.lower()
+    aliases = CITY_ALIASES.get(jurisdiction or "", ())
+    if any(re.search(rf"(?<!\w){re.escape(a)}(?!\w)", lowered) for a in aliases):
+        return question
+    return re.sub(r"[?.\s]*$", "", question) + f" in {name}?"
 
 
 SEARCH_SQL = """
@@ -351,9 +382,50 @@ def expand_to_sections(hits: list[SearchHit]) -> list[SearchHit]:
     return out
 
 
+# --- Rules, not commentary ----------------------------------------------------------------
+#
+# The FDA Food Code repeats most section numbers in its annexes: "Annex 3 3-201.11" explains
+# why rule 3-201.11 exists (public health reasons) but does not state the rule. Annex text is
+# written in plainer words, so it often ranks above the rule a question needs (eval/RESULTS.md,
+# "Free analysis"). So a chunk from "Annex N X" is swapped for the rule X itself, from the same
+# document, when that section exists; annex parts with no matching rule (Annex 5, Annex 7
+# Guide 3-B items) are kept. Chunk level, before expand_to_sections.
+
+ANNEX_SECTION = re.compile(r"^Annex \d+ (.+)$")
+
+# The first chunk of a named section in the same document as chunk `id` (also used below).
+RULE_FIRST_CHUNK_SQL = """
+SELECT id, jurisdiction, source, section, heading, page_start, page_end, url, content
+FROM chunks
+WHERE document_id = (SELECT document_id FROM chunks WHERE id = %(id)s)
+  AND section = %(section)s
+ORDER BY chunk_index
+LIMIT 1
+"""
+
+
+def rules_not_commentary(hits: list[SearchHit]) -> list[SearchHit]:
+    """`hits` with each annex chunk replaced by the first chunk of the rule it discusses."""
+    out: list[SearchHit] = []
+    with connect() as conn:
+        for hit in hits:
+            match = ANNEX_SECTION.match(hit.section or "")
+            row = (
+                conn.execute(
+                    RULE_FIRST_CHUNK_SQL, {"id": hit.id, "section": match.group(1)}
+                ).fetchone()
+                if match
+                else None
+            )
+            out.append(SearchHit(row[0], hit.distance, *row[1:]) if row else hit)
+    return out
+
+
 def section_search(query: str, k: int = 5, jurisdiction: str | None = None) -> list[SearchHit]:
-    """Vector search for chunks, then hand over the sections they belong to."""
-    return expand_to_sections(vector_search(query, k=k, jurisdiction=jurisdiction))
+    """Vector search for chunks (rules in place of annex commentary), then hand over the
+    sections they belong to."""
+    hits = rules_not_commentary(vector_search(query, k=k, jurisdiction=jurisdiction))
+    return expand_to_sections(hits)
 
 
 # --- Reranking ("vector-rerank") ----------------------------------------------------------
@@ -424,10 +496,210 @@ def search(
     return RETRIEVERS[name](query, k=k, jurisdiction=jurisdiction)
 
 
+# How many extra sources the search with the city named may add (see answer_search).
+CITY_EXTRA = 1
+
+
+def answer_search(
+    question: str,
+    k: int = 5,
+    jurisdiction: str | None = None,
+    retriever: str | None = None,
+    city: bool = True,
+) -> list[SearchHit]:
+    """The sources an answer is built on: the search for the question as typed, plus the
+    best new section from a second search with the city named.
+
+    The jurisdiction filter keeps other cities out, but it does not move the city's or its
+    state's rules up the ranking. "How long must I keep payroll records?" ranks federal
+    29 CFR 516 first and the stricter NY rule (12 NYCRR 146-2.1) 14th; with "in New York
+    City" added it ranks 1st. Searching only with the city added pushes federal and FDA
+    sources out for other questions (hit@5 0.85 -> 0.75), so the search as typed keeps its
+    k results and the city search adds CITY_EXTRA section(s) it did not already find, after
+    them. Nothing is added when the question already names its city, or `city` is False.
+    With a section retriever, sections the sent text refers to are added last
+    (with_references). RETRIEVER=several-section runs several searches instead (see
+    several_search below), and this search if writing them fails.
+    The app, the eval, the judge and `python -m rag.chain` all come through here.
+    """
+    from app.config import get_settings
+
+    name = retriever or get_settings().retriever
+    if name == SEVERAL:
+        sources = several_or_fallback(question, jurisdiction)
+        if sources is not None:
+            return sources
+        name = SEVERAL_FALLBACK
+    hits = search(question, k=k, jurisdiction=jurisdiction, retriever=name)
+    query = search_text(question, jurisdiction)
+    sections = name.endswith("section")
+    if not city or query == question:
+        return with_references(hits) if sections else hits
+    seen = {(h.source, h.section) for h in hits}
+    extra: list[SearchHit] = []
+    city_hits = vector_search(query, k=10, jurisdiction=jurisdiction)
+    if sections:
+        city_hits = rules_not_commentary(city_hits)
+    for hit in city_hits:
+        if (hit.source, hit.section) not in seen:
+            seen.add((hit.source, hit.section))
+            extra.append(hit)
+        if len(extra) == CITY_EXTRA:
+            break
+    if sections:  # same shape as the other sources: the whole section; then references
+        return with_references(hits + expand_to_sections(extra))
+    return hits + extra
+
+
+# --- Following references -----------------------------------------------------------------
+#
+# Rules point at each other: ADA 208.1 says parking spaces must comply with "Table 208.2",
+# which holds the numbers; the NYC Health Code says "as required by §81.09". Search finds the
+# pointing section but often not the one pointed at. So after the search, any section named
+# in the sent text ("Table 208.2", "§81.09", "Section 5-04", "in accordance with 3-501.16", and
+# the Food Code's paragraph signs "¶ 3-501.17(A)", "Subparagraph 3-501.19(B)")
+# that exists in the same document is sent as well, in the order they appear, at most
+# MAX_REFERENCES of them.
+
+MAX_REFERENCES = 2
+REFERENCE = re.compile(
+    r"(?:Table|§§?|¶¶?|Subparagraph|Section|section|in accordance with|under|see)\s*"
+    r"((?:\d+-)?\d+(?:[.-]\d+)+)"
+)
+
+
+def with_references(sources: list[SearchHit]) -> list[SearchHit]:
+    """`sources` plus up to MAX_REFERENCES sections that their text names (see above)."""
+    seen = {(s.source, s.section) for s in sources}
+    found: list[SearchHit] = []
+    with connect() as conn:
+        for source in sources:
+            for ref in REFERENCE.findall(source.content):
+                if len(found) == MAX_REFERENCES:
+                    break
+                if (source.source, ref) in seen:
+                    continue
+                params = {"id": source.id, "section": ref}
+                row = conn.execute(RULE_FIRST_CHUNK_SQL, params).fetchone()
+                if row:
+                    seen.add((source.source, ref))
+                    found.append(SearchHit(row[0], 1.0, *row[1:]))
+    return sources + expand_to_sections(found) if found else sources
+
+
+# --- Several searches ("several-section", the default since 2026-12-30) ---------------------
+#
+# One search for the question as typed often finds one of the rules it needs and misses the
+# others: "Can I pay a new employee less during training?" needs the training rule and the
+# minimum wage. So the small model writes 3 or 4 searches, one per rule or aspect
+# (rag/prompts.py SEARCH_SYSTEM), and each of them and the question is a plain vector search
+# for SEARCH_DEPTH chunks. Sections are ranked by reciprocal rank fusion: a section scores
+# 1 / (RRF_K + its rank) in each search's list of sections and the scores are added, so a
+# section that several searches find rises. The top SEVERAL_SECTIONS sections are sent, each
+# with the chunk every search ranked best in it (not only the single best over all searches:
+# keeping one lost the paragraph that answered the question, eval/RESULTS.md "Fixing how the
+# token limit cuts sections"). Then, as in answer_search, one section from a search with the
+# city named, and the sections the text refers to.
+# Graded on 2026-12-30 (eval/RESULTS.md): correctness 0.845 -> 0.945 on the 55 covered
+# questions of the first two sets, about 16,000 input tokens per answer instead of 10,000.
+# If writing the searches fails, answer_search falls back to SEVERAL_FALLBACK, so a question
+# never fails because of this step.
+
+SEVERAL = "several-section"
+SEVERAL_FALLBACK = "vector-section"
+SEARCH_DEPTH = 20
+RRF_K = 60
+SEVERAL_SECTIONS = 8
+MAX_SEARCHES = 4
+# The prompt asks for no section numbers; any that slip through are removed, because a bare
+# number pulls in chunks that merely mention it.
+SECTION_NUMBER = re.compile(
+    r"\b\d+\s*CFR\s*(?:Part\s*)?[\d.]+\b|\b[Ss]ection\s+\d+\([a-z]\)|§+\s*[\d.()-]+"
+)
+
+
+def clean_search(text: str) -> str:
+    return re.sub(r"\s+", " ", SECTION_NUMBER.sub("", text)).strip()
+
+
+def write_searches(question: str) -> list[str]:
+    """The small model's searches for `question` (at most MAX_SEARCHES, cleaned)."""
+    from pydantic import BaseModel, Field
+
+    from app.config import get_settings
+    from rag.llm import get_llm_client
+    from rag.prompts import SEARCH_SYSTEM
+
+    class Searches(BaseModel):
+        searches: list[str] = Field(description="3 or 4 short search queries")
+
+    model = get_settings().llm_model_small
+    with tracing.observe(
+        "write-searches", as_type="generation", model=model, input=question
+    ) as obs:
+        reply = get_llm_client().complete_json(
+            SEARCH_SYSTEM, question, Searches, model=model, effort="low"
+        )
+        searches = [c for c in (clean_search(x) for x in reply.parsed.searches) if c]
+        obs.update(
+            output=searches[:MAX_SEARCHES],
+            model=reply.model,
+            usage_details={"input": reply.input_tokens, "output": reply.output_tokens},
+        )
+    return searches[:MAX_SEARCHES]
+
+
+def several_search(
+    question: str, searches: list[str], jurisdiction: str | None = None
+) -> list[SearchHit]:
+    """Sources from the question plus `searches` (see above)."""
+    scores: dict[tuple, float] = {}
+    chunks: dict[tuple, dict[int, SearchHit]] = {}
+    for query in [question, *searches]:
+        hits = rules_not_commentary(vector_search(query, k=SEARCH_DEPTH, jurisdiction=jurisdiction))
+        seen: set[tuple] = set()
+        for hit in hits:
+            key = (hit.source, hit.section)
+            if key in seen:
+                continue
+            seen.add(key)  # this search's best chunk of the section
+            got = chunks.setdefault(key, {})
+            if hit.id not in got or hit.distance < got[hit.id].distance:
+                got[hit.id] = hit
+            scores[key] = scores.get(key, 0.0) + 1 / (RRF_K + len(seen))
+    top = sorted(scores, key=lambda key: -scores[key])[:SEVERAL_SECTIONS]
+    picked = [h for key in top for h in sorted(chunks[key].values(), key=lambda h: h.distance)]
+    sources = expand_to_sections(picked)
+    query = search_text(question, jurisdiction)
+    if query != question:
+        have = {(h.source, h.section) for h in sources}
+        for hit in rules_not_commentary(vector_search(query, k=10, jurisdiction=jurisdiction)):
+            if (hit.source, hit.section) not in have:
+                sources = sources + expand_to_sections([hit])
+                break
+    return with_references(sources)
+
+
+def several_or_fallback(question: str, jurisdiction: str | None = None) -> list[SearchHit] | None:
+    """several_search, or None when the searches could not be written (caller falls back)."""
+    try:
+        searches = write_searches(question)
+    except Exception as exc:  # any provider or parsing error: answer with the single search
+        logger.warning("writing searches failed, using %s: %s", SEVERAL_FALLBACK, exc)
+        with tracing.observe(
+            "several-searches-fallback", input=question, metadata={"error": str(exc)}
+        ):
+            pass
+        return None
+    if not searches:
+        return None
+    return several_search(question, searches, jurisdiction)
+
+
 if __name__ == "__main__":
     import sys
 
     question = " ".join(sys.argv[1:]) or "At what temperature must cold food be held?"
-    for hit in vector_search(question, jurisdiction="us-ny-nyc"):
+    for hit in answer_search(question, jurisdiction="us-ny-nyc"):
         pages = f" p{hit.page_start}" if hit.page_start else ""
         print(f"{hit.distance:.3f}  {hit.source} {hit.section or ''}{pages}  {hit.url}")

@@ -3,6 +3,12 @@
     python -m eval.run_eval                        # baseline: vector search, saves a run
     python -m eval.run_eval --label "hybrid"       # name the run after the experiment
     python -m eval.run_eval --show q033            # print what came back for one question
+    python -m eval.run_eval --no-city              # sources sent without the city section
+
+The ranked metrics (hit@k, MRR) score the search for the question as typed. The app then
+adds one more section, found by a second search with the city named (rag/retrieval.py
+answer_search). hit@sent scores exactly what the app sends the model: the top 5 plus that
+section; --no-city leaves the extra section out, for comparison.
 
 What it measures
 ----------------
@@ -24,6 +30,8 @@ counts, since long sections are split into several chunks).
                when a question needs two sections (city rule AND federal rule).
   unique@5     distinct sections among the top 5 chunks. Low = overlapping windows of one
                section crowd out other sources (a known week 1 problem).
+  hit@sent     1 if a gold section is among the sources the app sends the model (the top 5
+               plus the city section, see above), else 0.
   annex_hit@5  like hit@5, but a Food Code "Annex 3 3-501.16" chunk also counts for gold
                "3-501.16". Annex 3 explains the public health reasons for a section rather
                than stating the rule, so the strict metrics don't count it; the gap between
@@ -52,6 +60,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -60,8 +69,12 @@ from app.db import connect
 from rag.chunking import CHUNK_TOKENS, OVERLAP_TOKENS
 from rag.embeddings import embed_query
 from rag.retrieval import (
+    RETRIEVERS as APP_RETRIEVERS,
+)
+from rag.retrieval import (
     SEARCH_SQL,
     SearchHit,
+    answer_search,
     hybrid_search,
     jurisdictions_for,
     keyword_search,
@@ -135,6 +148,9 @@ class Question:
     gold: list[Gold]
     tags: list[str] = field(default_factory=list)
     notes: str = ""
+    # Sections that only support a point of the expected answer (e.g. FDA guidance in an
+    # annex). Not counted in any metric; the perfect-search test sends them with the gold.
+    optional_gold: list[Gold] = field(default_factory=list)
 
     @property
     def answerable(self) -> bool:
@@ -148,6 +164,7 @@ def load_dataset(path: Path = DATASET) -> list[Question]:
             continue
         row = json.loads(line)
         row["gold"] = [Gold(**g) for g in row.get("gold", [])]
+        row["optional_gold"] = [Gold(**g) for g in row.get("optional_gold", [])]
         try:
             questions.append(Question(**row))
         except TypeError as e:
@@ -166,7 +183,7 @@ def check_gold_exists(questions: list[Question]) -> list[str]:
     pairs = set(rows)
     problems = []
     for q in questions:
-        for g in q.gold:
+        for g in q.gold + q.optional_gold:
             ok = g.source in sources if g.section is None else (g.source, g.section) in pairs
             if not ok:
                 problems.append(f"{q.id}: no chunks for gold {g.label()}")
@@ -212,6 +229,9 @@ def summarise(rows: list[dict]) -> dict:
         out["MRR"] = statistics.mean(r["rr"] for r in answerable)
         out["recall@5"] = statistics.mean(r["recall@5"] for r in answerable)
         out["annex_hit@5"] = statistics.mean(r["annex_hit@5"] for r in answerable)
+        sent = [r["hit@sent"] for r in answerable if "hit@sent" in r]
+        if sent:
+            out["hit@sent"] = statistics.mean(sent)
     out["unique@5"] = statistics.mean(r["unique@5"] for r in rows)
     distances = [r["top1_distance"] for r in rows if r["top1_distance"] is not None]
     if distances:
@@ -238,6 +258,16 @@ def _hit_line(rank: int, hit: SearchHit, gold: list[Gold]) -> str:
     return f"   {mark}{rank:>2}. {hit.distance:.3f}  {where}"
 
 
+def sent_to_model(q: Question, retriever: str, city: bool = True) -> list[SearchHit] | None:
+    """The sources the app sends the model for q (rag/chain.py), or None for an eval-only
+    retriever such as vector-exact that the app cannot use."""
+    if retriever not in APP_RETRIEVERS:
+        return None
+    return answer_search(
+        q.question, k=ANSWER_K, jurisdiction=q.jurisdiction, retriever=retriever, city=city
+    )
+
+
 def show(q: Question, retriever: str) -> None:
     hits = RETRIEVERS[retriever](q.question, k=FETCH_K, jurisdiction=q.jurisdiction)
     print(f"{q.id} [{q.type}] {q.question}")
@@ -252,7 +282,18 @@ def _fmt(v) -> str:
 
 
 def print_report(summary: dict, by_type: dict, by_tag: dict, results: list[dict]) -> None:
-    cols = ["n", "hit@1", "hit@3", "hit@5", "hit@10", "MRR", "recall@5", "unique@5", "annex_hit@5"]
+    cols = [
+        "n",
+        "hit@1",
+        "hit@3",
+        "hit@5",
+        "hit@10",
+        "MRR",
+        "hit@sent",
+        "recall@5",
+        "unique@5",
+        "annex_hit@5",
+    ]
     print("\n" + "group".ljust(36) + "".join(c.rjust(12) for c in cols))
 
     def row(name: str, s: dict) -> None:
@@ -290,9 +331,17 @@ def main() -> None:
     parser.add_argument("--label", default="baseline", help="experiment name for the run file")
     parser.add_argument("--show", metavar="ID", help="print the retrieved chunks for one question")
     parser.add_argument("--no-save", action="store_true", help="don't write a run file")
+    parser.add_argument(
+        "--dataset", type=Path, default=DATASET, help="question file (e.g. eval/holdout.jsonl)"
+    )
+    parser.add_argument(
+        "--no-city",
+        action="store_true",
+        help="search the question as typed, without the city the app adds (for comparison)",
+    )
     args = parser.parse_args()
 
-    questions = load_dataset()
+    questions = load_dataset(args.dataset)
     if args.show:
         matches = [q for q in questions if q.id == args.show]
         if not matches:
@@ -310,6 +359,15 @@ def main() -> None:
         started = time.perf_counter()
         hits = search(q.question, k=FETCH_K, jurisdiction=q.jurisdiction)
         latency_ms = (time.perf_counter() - started) * 1000
+        sent = sent_to_model(q, args.retriever, city=not args.no_city)
+        if sent is not None and q.answerable:
+            extra: dict[str, Any] = {
+                "hit@sent": int(any(g.matches(h) for g in q.gold for h in sent))
+            }
+        else:
+            extra = {}
+        if sent is not None:
+            extra["sent"] = [f"{h.source} {h.section}" for h in sent]
         results.append(
             {
                 "id": q.id,
@@ -318,6 +376,7 @@ def main() -> None:
                 "question": q.question,
                 "gold": [asdict(g) for g in q.gold],
                 **score(q, hits),
+                **extra,
                 "latency_ms": round(latency_ms, 1),
                 "hits": [
                     {
@@ -359,11 +418,13 @@ def main() -> None:
         "git_commit": _git_commit(),
         "config": {
             "retriever": args.retriever,
+            "city_section": not args.no_city,
             "embedding_model": settings.embedding_model,
             "chunk_tokens": CHUNK_TOKENS,
             "overlap_tokens": OVERLAP_TOKENS,
             "fetch_k": FETCH_K,
             "answer_k": ANSWER_K,
+            "dataset": args.dataset.name,
             "dataset_size": len(questions),
         },
         "warnings": problems,

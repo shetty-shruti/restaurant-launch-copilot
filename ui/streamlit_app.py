@@ -9,6 +9,7 @@ environment to point it somewhere other than http://localhost:8000.
 
 from __future__ import annotations
 
+import dataclasses
 import html
 import os
 import re
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 
 import httpx
 import streamlit as st
-from cities import find_city
+from cities import COVERED, DEFAULT, by_name, uncovered_city
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -147,12 +148,52 @@ def ask(question: str, jurisdiction: str | None) -> UIAnswer:
     return parse_ask_response(resp.json())
 
 
+def renumber(result: UIAnswer) -> UIAnswer:
+    """Number the sources 1, 2, 3 in the order the answer first cites them.
+
+    The API's [n] is a chunk's place in the prompt, so an answer can read [3] [4] [1]. This
+    changes the page only: the trace, the eval and the judge keep the model's numbers.
+    Chunks the answer never cites are numbered after the cited ones, in rank order.
+
+    Sources lists only sources the text cites: the model's citation_ids can name sources it
+    dropped from the text (seen 2026-12-29: one sentence citing [1], citation_ids [1, 3, 6]).
+    """
+    in_text = list(dict.fromkeys(int(m) for m in CITE_RE.findall(result.answer)))
+    order = list(in_text)
+    order += [c.id for c in result.citations if c.id is not None and c.id not in order]
+    order += [
+        ch.citation.id
+        for ch in result.chunks
+        if ch.citation.id is not None and ch.citation.id not in order
+    ]
+    new = {old: n for n, old in enumerate(order, start=1)}
+
+    def cite(c: UICitation) -> UICitation:
+        return dataclasses.replace(c, id=new.get(c.id, c.id) if c.id is not None else None)
+
+    return dataclasses.replace(
+        result,
+        answer=CITE_RE.sub(lambda m: f"[{new.get(int(m[1]), int(m[1]))}]", result.answer),
+        citations=sorted(
+            (cite(c) for c in result.citations if not in_text or c.id in in_text),
+            key=lambda c: c.id or 0,
+        ),
+        chunks=[dataclasses.replace(ch, citation=cite(ch.citation)) for ch in result.chunks],
+    )
+
+
 def citation_label(c: UICitation) -> str:
     label = c.source
     if c.section:
-        # "Annex 3 8-501.20" reads as "Annex 3, 8-501.20"; plain section numbers get a §.
+        # Section numbers get a §: "§81.09". Named parts don't: "Annex 5", "APPENDIX 23-C".
+        # "Annex 3 8-501.20" reads as "Annex 3, 8-501.20".
         annex = re.match(r"(Annex \d+)\s+(.+)", c.section)
-        label += f", {annex[1]}, {annex[2]}" if annex else f" §{c.section}"
+        if annex:
+            label += f", {annex[1]}, {annex[2]}"
+        elif c.section[0].isdigit():
+            label += f" §{c.section}"
+        else:
+            label += f", {c.section}"
     if c.heading:
         label += f" ({c.heading})"
     if c.page_start:
@@ -173,6 +214,7 @@ JURISDICTION_LABEL = {"us-ny-nyc": "New York City", "us-ny": "New York State", "
 
 
 def show_result(result: UIAnswer) -> None:
+    result = renumber(result)
     with st.container(border=True):
         badge = CONFIDENCE_BADGE.get(result.confidence or "", "")
         st.markdown(f"#### Answer &nbsp; {badge}")
@@ -250,12 +292,34 @@ PLATE_ICON = (
 st.markdown(f"# {PLATE_ICON}Restaurant Launch Copilot", unsafe_allow_html=True)
 # Answers bold their key phrase. Streamlit draws <strong> at weight 600, which barely shows
 # against white-on-dark text, so use the font's full bold.
-st.html("<style>[data-testid='stMarkdownContainer'] strong { font-weight: 800; }</style>")
+# Bullet lists: state the markers outright and keep them inside the list's own box, so a
+# browser setting or dark-mode extension that resets list styles can't leave items with no
+# bullet (seen on 2026-12-29 in a dark page; not reproduced in Chromium light or dark).
+st.html(
+    "<style>"
+    "[data-testid='stMarkdownContainer'] strong { font-weight: 800; }"
+    "[data-testid='stMarkdownContainer'] ul { list-style: disc outside; padding-left: 1.4em; }"
+    "[data-testid='stMarkdownContainer'] ul ul { list-style-type: circle; }"
+    "[data-testid='stMarkdownContainer'] li { display: list-item; margin-left: 0; }"
+    "[data-testid='stMarkdownContainer'] li::marker { color: currentColor; }"
+    "</style>"
+)
 st.caption("Cited answers from NYC, New York State and federal food rules.")
 
 with st.sidebar:
     show_chunks = st.checkbox("Show retrieved chunks", value=False)
     st.caption(f"API: {API_URL}")
+
+# One search covers the picked city's own rules plus its state's and federal rules.
+city = by_name(
+    st.selectbox(
+        "City",
+        [c.name for c in COVERED],
+        index=COVERED.index(DEFAULT),
+        help="Answers use this city's rules together with its state and federal rules. "
+        "More cities appear here as their rules are loaded.",
+    )
+)
 
 with st.form("ask"):
     question = st.text_area(
@@ -274,12 +338,13 @@ status = st.empty()
 out = st.empty()
 if submitted:
     st.session_state.pop("result", None)
-    city, missing = find_city(question)
+    missing = uncovered_city(question, city)
     if len(question.strip()) < 3:
         status.warning("Please type a question (at least 3 characters).")
-    elif city is None:
+    elif missing:
+        loaded = ", ".join(c.name for c in COVERED)
         status.info(
-            f"{missing} isn't covered yet. Only New York City rules are loaded so far.",
+            f"{missing} isn't covered yet. Only {loaded} rules are loaded so far.",
             icon=":material/location_off:",
         )
     else:

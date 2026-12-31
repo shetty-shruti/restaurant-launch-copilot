@@ -106,6 +106,19 @@ It usually opens the browser by itself. Check: http://localhost:8501 shows
 "Restaurant Launch Copilot". The UI needs the API from step 5; if a question fails
 with a connection error, the API is not running.
 
+Pick the city above the question box (only New York City is loaded so far). The search
+covers that city's rules together with its state's and federal rules and keeps its top 5
+for the question as typed. When the question does not name the city, a second search with
+the city named ("How long must I keep payroll records in New York City?") adds the best
+section the first one missed, so a stricter local rule reaches the model as a 6th source.
+One answer, written for the question as typed. A question that names a city with no
+rules loaded (e.g. Chicago) gets a "not covered yet" note instead of an answer. Source
+numbers [1], [2], [3] on the page follow the order the answer cites them; the Langfuse
+trace keeps the model's own numbers.
+
+If the page shows `ImportError ... from 'cities'` after an update, stop Streamlit
+(`Ctrl+C`) and start it again: it keeps old helper modules loaded until restarted.
+
 ## Stop everything
 
 1. In the API and UI windows, press `Ctrl+C`.
@@ -159,9 +172,17 @@ python -m eval.run_eval --show q017                  # what came back for one qu
 python -m eval.run_eval --retriever vector-exact     # exact search: use when comparing experiments
 python -m eval.run_eval --retriever hybrid           # keyword + vector search (also: keyword)
 python -m eval.run_eval --no-save                    # print only, no run file
+python -m eval.run_eval --no-city                    # hit@sent without the extra city section
+python -m eval.run_eval --retriever vector-section --dataset eval/holdout.jsonl   # the held-out set
 ```
 
-Prints hit@5 and MRR. Current baseline: hit@5 0.83, MRR 0.66 (see `eval/RESULTS.md`).
+hit@k and MRR score the search for the question as typed. hit@sent scores what the app
+actually sends the model: that top 5 plus the city section (see step 6). The judge and
+`python -m rag.chain` go through the same chain as `/ask`, so they get the city section too.
+
+Prints hit@5, MRR and hit@sent. Current defaults (vector-section with rules instead of annex
+commentary and references followed, 3,314 chunks): 54 questions hit@5 0.92, MRR 0.69,
+hit@sent 0.94; holdout hit@5 0.86, hit@sent 0.86 (see `eval/RESULTS.md`).
 
 ### Judge (answer quality, Claude)
 
@@ -170,12 +191,25 @@ python -m eval.judge --ids q001,q033        # just these questions
 python -m eval.judge --limit 5              # the first 5 questions
 python -m eval.judge --ids q017 --retriever hybrid   # answers built on hybrid search
 python -m eval.judge --rejudge eval/runs/<run>.json   # re-score saved answers, judge calls only
-python -m eval.judge                        # all 53 questions (about $2 to 3)
+python -m eval.judge --rejudge eval/runs/<run>.json --judge-model claude-haiku-5-5   # cheap judge, about 3% of the Opus cost
+python -m eval.judge                        # every question in eval/dataset.jsonl (about $2 to 3)
 ```
 
 Each question costs 2 Claude calls: one answer (Sonnet) and one judge verdict (Opus).
 The API does not need to be running; the judge calls the chain directly. Results go to
 `eval/runs/<time>_judge_<label>.json`. Details: [eval/README.md](../eval/README.md).
+
+The 2026-12-30 results in `eval/RESULTS.md` were graded at half price through the Message
+Batches API, with the Haiku judge (`claude-haiku-5-5`), by `scripts/batch_eval.py`. Each run
+prints its cost and stops before sending if its estimate passes `--cap`:
+
+```powershell
+python scripts/batch_eval.py --arms fixed --sets dataset.jsonl,holdout.jsonl,holdout2.jsonl --no-reuse --label check --cap 2.00
+```
+
+`--arms current` is the old search (`vector-section`), `fixed` the app's search with the saved
+searches in `eval/runs/multi_searches.json`; `--prompt v6` tries another answer prompt;
+`--ids q001,h12` limits it to some questions. A batch usually finishes within minutes.
 
 Columns in the printed table, each 0 to 1:
 
@@ -189,23 +223,45 @@ Columns in the printed table, each 0 to 1:
 
 ### Switch the app's search and answer prompt
 
-Since 2026-12-29 `/ask` (and so the UI) uses `vector-section`: vector search for the top 5
-chunks, then the whole sections they come from (up to 3,000 tokens a section, 9,000 in all),
-with answer prompt `v2`. These two lines in `.env` choose them:
+Since 2026-12-30 `/ask` (and so the UI) uses `several-section`, "several searches":
+
+1. The small model (`LLM_MODEL_SMALL`, Haiku) writes 3 or 4 short searches for the question,
+   one per rule it needs (for "Can I pay a trainee less?": the training rule, the minimum
+   wage, ...). About $0.001 and 1 to 2 seconds a question.
+2. The question and each search are vector searches; sections that several searches find
+   rank higher (reciprocal rank fusion). The top 8 sections are sent, each with the part that
+   every search matched, up to 3,000 tokens a section and 9,000 in all.
+3. As before: one more section from a search with the city named, and up to 2 sections the
+   sources refer to.
+
+If step 1 fails (API error, timeout, bad reply), the question is answered with the old
+search, `vector-section`, instead of failing. Answer prompt `v2`. These two lines in `.env`
+choose them:
 
 ```
-RETRIEVER=vector-section
+RETRIEVER=several-section
 ANSWER_PROMPT=v2
 ```
+
+**To go back to the old search**, change the first line to `RETRIEVER=vector-section` (one
+vector search for the top 5 chunks, then their whole sections, the default from 2026-12-29
+to 2026-12-30). Restart the API afterwards (`Ctrl+C`, then `uvicorn app.main:app --reload`
+again): `--reload` only watches `.py` files, not `.env`.
+
+**To see the searches it wrote**, open the question's trace in Langfuse (the UI and
+`python -m rag.chain` print its link; or Langfuse > Tracing > Traces, newest first). Under
+`ask` > `several-section-search` the `write-searches` step shows the question as input and
+the searches as output, with its tokens. The `several-section-search` step's output lists the
+sections that were sent. When step 1 failed, a `several-searches-fallback` step holds the
+error, and the sources come from the old search. The searches are written fresh for every
+question, so they can differ a little from one run to the next.
 
 Other searches: `vector` (the old baseline: 5 chunks only), `hybrid` (keyword plus vector,
 merged with reciprocal rank fusion), `vector-rerank` (top 30 reranked by bge-reranker-base;
 adds ~8 s a question on a laptop CPU). `ANSWER_PROMPT=v1` is the original prompt, without the
-rule that leaves out side rules. To go back to the old baseline set `RETRIEVER=vector` and
-`ANSWER_PROMPT=v1`. Restart the API afterwards
-(`Ctrl+C`, then `uvicorn app.main:app --reload` again): `--reload` only watches `.py`
-files, not `.env`. The trace name in Langfuse shows which one ran (`vector-search` or
-`hybrid-search`).
+rule that leaves out side rules. `ANSWER_PROMPT=v3`, `v4`, `v5` and `v6` are experiments that were
+tested and not adopted (eval/RESULTS.md). The trace name in Langfuse shows which search ran (`several-section-search`,
+`vector-section-search`, ...).
 
 The evals don't need the `.env` change: `--retriever hybrid` picks the search for one run
 (`eval.judge` without it uses `RETRIEVER` from `.env`). Results so far are in
@@ -221,7 +277,7 @@ python -m ingest.parse --only "NYC Rules Chapter 23 (Inspections)"
 python -m ingest.index --only "NYC Rules Chapter 23 (Inspections)"
 ```
 
-All 14 documents (leave out `--only`):
+All 15 documents (leave out `--only`):
 
 ```powershell
 python -m ingest.parse

@@ -48,7 +48,24 @@ documents:
     version: "2026"
     parse:
       section: '^(\d-\d{3}\.\d{2,3})\s'  # 2 or 3 digits: 4-204.112 is its own section
-      part: '^(Annex \d+)\.'
+      # The running header names the part. Every part gets its own sections, so text with
+      # no numbered heading (Annex 4 to 6) is not filed under the last section before it.
+      part: '^(Annex \d+)\.|^(Index|Summary of Changes)$'
+      parts:
+        # Annex 2 lists references under each section, then ends with two bold parts of
+        # its own ("3. Supporting Documents", "4. Food Defense Guidance ...").
+        Annex 2:
+          section: '^(\d-\d{3}\.\d{2,3})\s|^(\d)\.\s'
+          bold: true
+        # Annex 7 is forms and guides. Its "3-501.12 ..." lines are references listed
+        # under each inspection-report item, not sections, so it is split on the bold
+        # titles of its forms, guides and charts, and on Guide 3-B's numbered items
+        # ("36. Thermometers provided and accurate." -> "Annex 7 Guide 3-B item 36").
+        Annex 7:
+          section: '^((?:FORM|Guide|Chart) \d-[A-Z])\s|^(?P<item>\d{1,2})\.\s'
+          bold: true
+        Index: {skip: true}  # page numbers, not rules
+        Summary of Changes: {section: null}  # one section: what changed since 2022
 
   # Only the two restaurant sections of Part 101 (the rest is packaged-food labelling).
   # The rest of the part is deliberately NOT indexed: questions about it are good
@@ -131,6 +148,9 @@ documents:
     parse:
       # 101 to 1010, so a year such as "2010 ADA Standards" is not taken for a section
       section: '^((?:10\d\d|[1-9]\d\d)(?:\.\d+){0,5})\s'
+      part: '^(Index and List of Figures)$'  # the back-of-book index, after 1010.1
+      parts:
+        Index and List of Figures: {skip: true}
 
   # --------------------------------------------------------------------------- New York State
   - source: NY Hospitality Wage Order Summary
@@ -143,6 +163,22 @@ documents:
     version: rates as of 2026-01-01
     parse:
       tables: true
+
+  # The full order (the summary above is only its rate tables): employer records kept 6 years
+  # (146-2.1, stricter than federal 3 years in 29 CFR 516.5), pay notices, tip sharing/pooling,
+  # spread of hours, call-in pay, uniforms, definitions. Rates in 146-1.2 to 146-1.9 run to
+  # 2026-01-01 and match the summary; earlier years are listed too. The dol.ny.gov copy of
+  # the same file refuses scripts (403), this forms.labor.ny.gov one does not.
+  - source: 12 NYCRR 146
+    title: "12 NYCRR Part 146: Hospitality Industry Wage Order (full text, CR 146)"
+    jurisdiction: us-ny
+    publisher: NYS Department of Labor
+    doc_type: regulation
+    url: https://forms.labor.ny.gov/WP/CR146.pdf
+    file: ny-12-nycrr-146-hospitality-wage-order.pdf
+    version: CR 146 (09/24)
+    parse:
+      section: '^§\s?(146-\d\.\d+)\.?\s'  # TOC lines have no §, so they are not taken
 
   # --------------------------------------------------------------------------- New York City
   - source: NYC Health Code Article 81

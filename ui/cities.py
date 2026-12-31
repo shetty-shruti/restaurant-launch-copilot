@@ -1,8 +1,12 @@
-"""Which city a question is about, so the page can search that city's rules.
+"""The cities the page lets you pick, and the cities it has no rules for yet.
+
+The city comes from the picker on the page. The API searches that city's rules together
+with its state's and federal rules, in one search, and gives one answer.
 
 Only New York City is loaded today. To add a city, ingest its documents under a new
-jurisdiction id (e.g. "us-ma-boston") and add it to COVERED with the names people use
-for it; then take it out of NOT_COVERED.
+jurisdiction id (e.g. "us-ma-boston"), add it to COVERED with the names people use for it,
+add its name to CITY_NAMES and CITY_ALIASES in rag/retrieval.py (the search adds the
+city's name to the question), and take it out of NOT_COVERED.
 """
 
 from __future__ import annotations
@@ -54,13 +58,15 @@ def _mentions(question: str, name: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", question.lower()) is not None
 
 
-def find_city(question: str) -> tuple[City | None, str | None]:
-    """(covered city, None) if the question names one we have, or the default when it names
-    no city; (None, city name) if it names a city we don't cover yet."""
-    for city in COVERED:
-        if any(_mentions(question, alias) for alias in city.aliases):
-            return city, None
-    for name in NOT_COVERED:
-        if _mentions(question, name):
-            return None, name
-    return DEFAULT, None
+def by_name(name: str) -> City:
+    return next(c for c in COVERED if c.name == name)
+
+
+def uncovered_city(question: str, picked: City) -> str | None:
+    """The name of a city we have no rules for, if the question asks about one.
+
+    "Atlanta" alone means Atlanta, but a question that also names the picked city (e.g. a
+    restaurant on "Atlanta Avenue, Brooklyn") is about the picked city."""
+    if any(_mentions(question, alias) for alias in picked.aliases):
+        return None
+    return next((name for name in NOT_COVERED if _mentions(question, name)), None)

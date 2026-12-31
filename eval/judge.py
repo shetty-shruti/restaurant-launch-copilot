@@ -54,6 +54,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -65,7 +66,7 @@ from rag import tracing
 from rag.chain import answer
 from rag.embeddings import embed_query
 from rag.llm import get_llm_client
-from rag.retrieval import RETRIEVERS
+from rag.retrieval import RETRIEVERS, SEVERAL
 
 JUDGE_MODEL = "claude-opus-5-6"  # stronger than, and different from, the answering model
 
@@ -300,16 +301,21 @@ def main() -> None:
     p.add_argument("--judge-model", default=JUDGE_MODEL)
     p.add_argument(
         "--retriever",
-        choices=sorted(RETRIEVERS),
+        choices=sorted([*RETRIEVERS, SEVERAL]),
         help="search for /ask (default: RETRIEVER in .env)",
     )
     p.add_argument("--rejudge", help="saved judge run: re-score its answers, no new /ask calls")
     p.add_argument("--workers", type=int, default=4, help="questions processed in parallel")
     p.add_argument("--label", default="judge")
     p.add_argument("--no-save", action="store_true")
+    p.add_argument(
+        "--dataset",
+        type=Path,
+        help="question file (default: eval/dataset.jsonl); eval/holdout.jsonl is the held-out set",
+    )
     args = p.parse_args()
 
-    questions = load_dataset()
+    questions = load_dataset(args.dataset) if args.dataset else load_dataset()
     saved: dict[str, dict] = {}
     if args.rejudge:
         old = json.loads(open(args.rejudge, encoding="utf-8").read())
